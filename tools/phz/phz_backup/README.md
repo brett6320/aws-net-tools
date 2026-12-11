@@ -35,10 +35,21 @@ python tools/phz/phz_backup/phz_backup.py restore-plan latest --zone corp.intern
   --into Z0123456789ABCDEFGHIJ -o corp.refill.sh
 ```
 
-Backups are written to `backups/phz/<account>/<timestamp>/`: one `<zone-id>_<name>.json` per zone and a
-`manifest.json`. A backup can be named by its directory, by one zone file, or as `latest` / `previous`
-(add `--account` when the root holds backups of several accounts). The root is `./backups/phz`, or
-`--backup-dir` / `VPCE_BACKUP_DIR`. Backups never overwrite each other.
+Each backup writes two copies:
+
+- **Archive:** `backups/phz/<account>/<timestamp>/`, one `<zone-id>_<name>_<timestamp>.json` per zone and a
+  `manifest_<timestamp>.json`. Archives never overwrite each other.
+- **Current:** `backups/phz/<account>/<zone-id>_<name>.json` and `manifest.json`, overwritten with the
+  latest data on every run. A zone's current file is replaced only when that zone is backed up again, so
+  after a run with `--zone` the directory still holds the other zones' last backups; `manifest.json` lists
+  the latest run only. Current files are written only after the whole archive is, so a failed run leaves
+  them as they were. Zones deleted from AWS keep their last current file until you remove it; a zone
+  deleted and recreated under the same name gets a new ID and so a second current file. Remove stale
+  files before running `restore-plan` against the current directory.
+
+A backup can be named by its directory (an archive directory, or `backups/phz/<account>` for the current
+copies), by one zone file, or as `latest` / `previous` (the newest archives; add `--account` when the root
+holds backups of several accounts). The root is `./backups/phz`, or `--backup-dir` / `VPCE_BACKUP_DIR`.
 
 Keep copies somewhere other than the account they protect (the backup files are plain JSON, safe to put
 in an S3 bucket or a repository; they hold no secrets).
@@ -113,7 +124,7 @@ account, which sees its own VPCs and VPCs shared with it. The summary shows how 
 | | `--no-authorizations` | Don't read pending authorizations |
 | | `--owner-cache FILE`, `--no-owner-cache` | VPC owner map location, or don't use it |
 | | `--backup-dir DIR` | Backups root |
-| | `--json` | Print the summary (and backup and report paths) as JSON |
+| | `--json` | Print the summary (and archive, current and report paths) as JSON |
 | | `--no-html` | Don't write the HTML reports |
 | | `--reports-dir DIR` | HTML report root |
 | `restore-plan` | `BACKUP` | Backup directory, zone file, `latest` or `previous` |
