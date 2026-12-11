@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 from pathlib import Path
 
 import boto3
@@ -60,10 +62,10 @@ def test_missing_cache_is_bad_input(tmp_path):
 
 
 def test_resolve_profile(aws_config):
-    aws_config({"app": ACCT, "app-priv": ACCT, "two-a": OTHER, "two-b-ro": OTHER, "dup1": "111111111111",
+    aws_config({"app": ACCT, "app-priv": ACCT, "two-a": OTHER, "two-b-readonly": OTHER, "dup1": "111111111111",
                 "dup2": "111111111111"})
     assert core.resolve_profile(ACCT) == "app"
-    assert core.resolve_profile(OTHER) == "two-b-ro"
+    assert core.resolve_profile(OTHER) == "two-b-readonly"
     assert core.resolve_profile(OTHER, preferred="two-a") == "two-a"
     assert core.resolve_profile("111111111111", {"111111111111": "x"}) == "x"
     with pytest.raises(LookupError, match="several"):
@@ -72,15 +74,30 @@ def test_resolve_profile(aws_config):
         core.resolve_profile("333333333333")
 
 
+def test_resolve_profile_excludes_the_strict_list(aws_config, monkeypatch):
+    aws_config({"a-priv": ACCT, "a-ADM": ACCT, "a-cpar": ACCT, "a-ro": ACCT, "b-RO": OTHER, "b-net": OTHER})
+    with pytest.raises(LookupError, match="no profile"):
+        core.resolve_profile(ACCT)
+    assert core.resolve_profile(OTHER) == "b-net"
+    # PROXY_INV_PROFILE_EXCLUDE_SUFFIXES only adds; a narrower or blank value changes nothing
+    for value in ("-priv,-cpar", "", " "):
+        monkeypatch.setenv("PROXY_INV_PROFILE_EXCLUDE_SUFFIXES", value)
+        with pytest.raises(LookupError, match="no profile"):
+            core.resolve_profile(ACCT)
+    monkeypatch.setenv("PROXY_INV_PROFILE_EXCLUDE_SUFFIXES", "-NET")
+    with pytest.raises(LookupError, match="no profile"):
+        core.resolve_profile(OTHER)
+
+
 def test_resolve_profile_prefix(aws_config):
-    aws_config({"app": ACCT, "hcli-app": ACCT, "two-ro": OTHER, "hcli-two": OTHER, "hcli-two-ro": OTHER,
+    aws_config({"app": ACCT, "hcli-app": ACCT, "two-readonly": OTHER, "hcli-two": OTHER, "hcli-two-readonly": OTHER,
                 "x-a": "111111111111", "x-b": "111111111111", "hcli-only": "222222222222"})
     assert core.resolve_profile(ACCT) == "hcli-app"
     assert core.resolve_profile(ACCT, preferred="app") == "app"
     with pytest.raises(LookupError, match="several"):
         core.resolve_profile(ACCT, prefix="")  # turned off
-    assert core.resolve_profile(OTHER) == "hcli-two-ro"  # several hcli-: the read-only one of those
-    assert core.resolve_profile(OTHER, prefix="two") == "two-ro"
+    assert core.resolve_profile(OTHER) == "hcli-two-readonly"  # several hcli-: the read-only one of those
+    assert core.resolve_profile(OTHER, prefix="two") == "two-readonly"
     assert core.resolve_profile("222222222222", prefix="zzz") == "hcli-only"  # not ambiguous
     with pytest.raises(LookupError, match="several"):
         core.resolve_profile("111111111111")
@@ -168,6 +185,9 @@ def test_end_to_end(tmp_path, aws_config, moto_collectors):
                   "--exclude-account", OTHER, "-q"],
                  session_for=lambda profile: boto3.Session(region_name=REGION))
     assert rc == 0
+    if os.name == "posix":                      # inventories are private: 0600 files, 0700 new directories
+        assert stat.S_IMODE(os.stat(out).st_mode) == stat.S_IMODE(os.stat(js).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(out.parent).st_mode) == 0o700
     data = json.loads(js.read_text())
     assert data["services_not_read"] == ["WorkSpaces", "MWAA", "App Runner"]
     assert data["excluded_accounts"] == [OTHER]
@@ -494,6 +514,9 @@ def test_rerender_current_report_in_place(tmp_path, capsys):
     assert meta[0].endswith("from proxy-inventory.html (no AWS calls)") and meta[1] == "Application tag"
     copies = list((tmp_path / "reports").glob(f"*-*-*/{ACCT}/proxy-inventory_*.html"))
     assert len(copies) == 1 and copies[0].read_text() == src.read_text()
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(copies[0]).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(copies[0].parent).st_mode) == 0o700
     data = json.loads(js.read_text())
     assert data["generated_at"] == "2026-11-01T09:00:00+00:00" and data["key_tag"] == "AppCatID"
     assert data["resources"][0]["tags"] == {"AppCatID": "APP-1", "Team": "a=b"}
@@ -574,3 +597,13 @@ def test_retry_throttled(monkeypatch):
     with pytest.raises(ClientError):
         core._retry_throttled(fn, "t")
     assert len(calls) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_pi_html_write_is_private(tmp_path):
+    out = tmp_path / "x.html"
+    out.write_text("old")
+    os.chmod(out, 0o644)
+    tables = [{"id": "t", "title": "x", "columns": [["a", "A"]], "rows": [{"a": "1"}]}]
+    pi_html.write(out, "T", tables=tables)
+    assert stat.S_IMODE(os.stat(out).st_mode) == 0o600 and "<title>T</title>" in out.read_text()

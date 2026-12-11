@@ -25,6 +25,7 @@ import hashlib
 import json
 import logging
 import re
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -32,6 +33,9 @@ from typing import Any, Callable, Iterable, Iterator
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
+import secure_io  # noqa: E402
 
 log = logging.getLogger("dx_backup")
 
@@ -268,17 +272,16 @@ def write_backup(snapshot: dict, backup_dir: str | Path) -> Path:
     for o in snapshot["objects"].values():
         rel = f"{DIRS[o['kind']]}/{_safe(o['id'])}.json"
         data = (json.dumps(o, indent=2, sort_keys=True) + "\n").encode()
-        (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_bytes(data)
+        secure_io.write_private_bytes(root / rel, data, owned_root=root)
         files[rel] = _sha(data)
     manifest = {**snapshot["manifest"], "counts": counts(snapshot), "files": dict(sorted(files.items()))}
-    (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    secure_io.write_private_text(root / "manifest.json", json.dumps(manifest, indent=2) + "\n", owned_root=root)
     return root
 
 
 def load_backup(path: str | Path) -> dict:
-    """Read a backup directory (or its manifest.json). A file whose hash doesn't match the
-    manifest is still loaded, with a warning."""
+    """Read a backup directory (or its manifest.json). Every file the manifest lists must exist,
+    stay inside the backup directory and match its SHA-256, otherwise nothing is loaded."""
     root = Path(path)
     if root.name == "manifest.json":
         root = root.parent
@@ -291,17 +294,25 @@ def load_backup(path: str | Path) -> dict:
     if manifest.get("format", 0) > FORMAT:
         raise ValidationError(f"{mpath} uses backup format {manifest['format']}; this version reads up to {FORMAT}")
     warnings = list(manifest.get("warnings") or [])
+    problems: list[str] = []
     objects: dict[str, dict] = {}
+    base = root.resolve()
     for rel, digest in (manifest.get("files") or {}).items():
-        f = root / rel
+        f = (base / rel).resolve()
+        if not f.is_relative_to(base):
+            problems.append(f"{rel}: path is outside the backup directory")
+            continue
         if not f.is_file():
-            warnings.append(f"{rel}: listed in the manifest but missing")
+            problems.append(f"{rel}: listed in the manifest but missing")
             continue
         data = f.read_bytes()
         if _sha(data) != digest:
-            warnings.append(f"{rel}: contents don't match the manifest hash (edited after the backup?)")
+            problems.append(f"{rel}: contents don't match the manifest hash (edited after the backup?)")
+            continue
         o = json.loads(data)
         objects[f"{o['kind']}/{o['id']}"] = o
+    if problems:
+        raise ValidationError(f"{root} failed its integrity check, nothing was loaded: " + "; ".join(problems))
     manifest = {**manifest, "warnings": warnings, "path": str(root)}
     return {"manifest": manifest, "objects": dict(sorted(objects.items()))}
 

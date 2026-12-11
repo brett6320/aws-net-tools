@@ -1,8 +1,10 @@
 import copy
 import datetime as dt
 import json
+import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -272,15 +274,36 @@ def test_write_and_load_round_trip(fake, tmp_path):
         core.write_backup(snap, tmp_path)
 
 
-def test_load_flags_edits_and_missing_files(fake, tmp_path):
+def test_load_refuses_edited_files(fake, tmp_path):
     root = core.write_backup(snapshot(fake, generated="2026-10-26T12:00:00+00:00"), tmp_path)
     f = root / "lags" / f"{LAG}.json"
     f.write_text(f.read_text().replace("nyc-lag-b", "edited"))
+    with pytest.raises(core.ValidationError, match=r"integrity check.*lags/.*don't match the manifest hash"):
+        core.load_backup(root)
+
+
+def test_load_refuses_missing_files(fake, tmp_path):
+    root = core.write_backup(snapshot(fake, generated="2026-10-26T12:00:00+00:00"), tmp_path)
     (root / "connections" / f"{CON}.json").unlink()
-    loaded = core.load_backup(root)
-    w = " ".join(loaded["manifest"]["warnings"])
-    assert "don't match the manifest hash" in w and "missing" in w
-    assert f"connection/{CON}" not in loaded["objects"]
+    with pytest.raises(core.ValidationError, match=r"integrity check.*connections/.*missing"):
+        core.load_backup(root)
+
+
+def test_load_refuses_manifest_paths_outside_the_backup(fake, tmp_path):
+    root = core.write_backup(snapshot(fake, generated="2026-10-26T12:00:00+00:00"), tmp_path)
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    m = json.loads((root / "manifest.json").read_text())
+    m["files"]["../../../outside.json"] = core._sha(b"{}")
+    (root / "manifest.json").write_text(json.dumps(m))
+    with pytest.raises(core.ValidationError, match="outside the backup directory"):
+        core.load_backup(root)
+
+
+def test_load_ignores_unlisted_files(fake, tmp_path):
+    root = core.write_backup(snapshot(fake, generated="2026-10-26T12:00:00+00:00"), tmp_path)
+    (root / "vifs" / "injected.json").write_text(json.dumps({"kind": "vif", "id": "dxvif-injected"}))
+    assert "vif/dxvif-injected" not in core.load_backup(root)["objects"]
 
 
 def test_load_rejects_non_backups(tmp_path):
@@ -624,6 +647,9 @@ def test_cli_backup_diff_restore(cli_env, fake, capsys):
 
     assert dx_backup.main(["restore-plan", "previous", "--against", "latest", "-o", "plan.sh"]) == 2
     assert "--mtu 9001" in Path("plan.sh").read_text()
+    if os.name == "posix":                               # backups, reports and plans are private
+        for p in (*Path("backups").rglob("*"), *Path("reports").rglob("*"), Path("plan.sh")):
+            assert _mode(p) == (0o700 if p.is_dir() else 0o600), p
     assert dx_backup.main(["restore-plan", "latest"]) == 0                  # live matches
     assert "Nothing to do" in capsys.readouterr().out
     assert dx_backup.main(["restore-plan", "live"]) == 1
@@ -652,3 +678,12 @@ def test_cli_live_account_mismatch_and_errors(cli_env, fake, monkeypatch, caplog
     for name in ("DXB_REGION", "DXB_REGIONS", "AWS_REGION", "AWS_DEFAULT_REGION"):
         monkeypatch.delenv(name, raising=False)
     assert dx_backup.main(["backup"]) == 1                                  # no region anywhere
+
+
+# ---------- output permissions ----------
+
+def _mode(p) -> int:
+    return stat.S_IMODE(os.stat(p).st_mode)
+
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")

@@ -29,7 +29,7 @@ the Policy object, or a bare NetworkAclEntrySet); otherwise from the live policy
 against both.
 
 Member account profiles are found in the local AWS config by account id;
-profiles ending in -priv or -cpar are never used.
+profiles ending in -priv, -adm, -cpar or -ro are never used.
 
 Configuration (.env, all optional; CLI flags override):
 
@@ -84,8 +84,10 @@ truststore.inject_into_ssl()
 import boto3  # noqa: E402
 from botocore.exceptions import BotoCoreError, ClientError  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
+import secure_io  # noqa: E402
 from lib import html_report  # noqa: E402
-from lib.accounts import DEFAULT_EXCLUDE_SUFFIXES, pick_profile, profile_lookup, resolve_admin_profile  # noqa: E402
+from lib.accounts import DEFAULT_EXTRA_EXCLUDE_SUFFIXES, EXCLUDE_SUFFIX_HELP, pick_profile, profile_lookup, resolve_admin_profile  # noqa: E402
 from lib.aws_common import err_text, _g, get_client, get_policy, get_session, list_policies, normalize_proto, resolve_regions
 
 log = logging.getLogger("fmm_nacl_audit")
@@ -702,20 +704,20 @@ def write_outputs(findings: list[Finding], stats: dict, json_path, csv_path, htm
     """Write the JSON, CSV and HTML reports to whichever paths are set."""
     for path in (json_path, csv_path, html_path):
         if path:
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            secure_io.ensure_private_dir(Path(path).parent)
     if json_path:
-        with open(json_path, "w", encoding="utf-8") as fh:
+        with secure_io.open_private(json_path, "w", encoding="utf-8") as fh:
             json.dump({"stats": stats, "findings": [asdict(f) for f in findings]}, fh, indent=2)
         log.info("Wrote JSON to %s", json_path)
     if csv_path:
-        with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+        with secure_io.open_private(csv_path, "w", newline="", encoding="utf-8") as fh:
             w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
             w.writeheader()
             for f in findings:
                 w.writerow({**asdict(f), "subnets": ";".join(f.subnets)})
         log.info("Wrote %d rows to %s", len(findings), csv_path)
     if html_path:
-        with open(html_path, "w", encoding="utf-8") as fh:
+        with secure_io.open_private(html_path, "w", encoding="utf-8") as fh:
             fh.write(render_html(findings, stats, policy))
         log.info("Wrote HTML to %s", html_path)
 
@@ -750,8 +752,8 @@ def main() -> int:
     p.add_argument("--account", action="append", help="Restrict to account id(s); repeatable/comma-separated")
     p.add_argument("--account-profile", action="append", metavar="ACCOUNT=PROFILE",
                    help="Force the local profile used for an account (repeatable)")
-    p.add_argument("--exclude-profile-suffix", default=DEFAULT_EXCLUDE_SUFFIXES,
-                   help=f"Comma-separated profile name suffixes never used (default {DEFAULT_EXCLUDE_SUFFIXES})")
+    p.add_argument("--exclude-profile-suffix", default=DEFAULT_EXTRA_EXCLUDE_SUFFIXES, metavar="LIST",
+                   help=EXCLUDE_SUFFIX_HELP)
     p.add_argument("--nacl-scope", choices=["subnets", "fmmanaged", "all"], default="subnets",
                    help="Which NACLs to check: those on subnets in the policy's tag scope (default), "
                         "those tagged FMManaged=true, or every NACL")

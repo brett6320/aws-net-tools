@@ -46,6 +46,10 @@ from dotenv import load_dotenv  # noqa: E402
 
 from plr_export import THEMES, render_html  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
+import secure_io  # noqa: E402
+import profile_guard  # noqa: E402
+
 load_dotenv()
 
 logging.basicConfig(
@@ -58,7 +62,6 @@ for _noisy in ("botocore", "boto3", "urllib3"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 PROFILE_PREFIX = "hcli-"
-PROFILE_EXCLUDED_SUFFIXES = ("-priv", "-cpar")
 DEFAULT_LIMIT = 100
 DEFAULT_CACHE_PATH = os.getenv("PL_REVIEW_CACHE_PATH") or None  # None = in-memory only
 DEFAULT_CACHE_TTL = int(os.getenv("PL_REVIEW_CACHE_TTL", str(7 * 24 * 3600)))
@@ -192,7 +195,7 @@ class PrefixListReport:
 # Profiles / sessions
 # --------------------------------------------------------------------------- #
 def is_valid_profile(name: str) -> bool:
-    return name.startswith(PROFILE_PREFIX) and not name.endswith(PROFILE_EXCLUDED_SUFFIXES)
+    return name.startswith(PROFILE_PREFIX) and not profile_guard.is_excluded(name)
 
 
 def discover_profiles() -> list[str]:
@@ -251,9 +254,8 @@ class DiskCache:
         if not (self.enabled and self._dirty and self.path is not None):
             return
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._data, indent=1))
+            secure_io.write_private_text(tmp, json.dumps(self._data, indent=1))
             tmp.replace(self.path)
             log.debug("Saved cache %s (%d keys)", self.path, len(self._data))
         except OSError as e:
@@ -665,10 +667,10 @@ def review_prefix_list(
     candidates = profiles if profiles is not None else discover_profiles()
     if profile:
         if not is_valid_profile(profile):
-            raise SystemExit(f"Profile {profile!r} violates naming policy ({PROFILE_PREFIX}*, not *-priv/*-cpar)")
+            raise SystemExit(f"Profile {profile!r} violates naming policy ({PROFILE_PREFIX}*, not *-priv/*-adm/*-cpar/*-ro)")
         candidates = [profile] + [p for p in candidates if p != profile]
     if not candidates:
-        raise SystemExit("No valid profiles found (expect hcli-* excluding -priv/-cpar)")
+        raise SystemExit("No valid profiles found (expect hcli-* excluding -priv/-adm/-cpar/-ro)")
     log.info("Scanning %d profile(s) in %s", len(candidates), region)
 
     disk = DiskCache(Path(cache_path) if cache_path else None, cache_ttl, enabled=use_cache)
@@ -900,7 +902,7 @@ def write_report(report: PrefixListReport, out_dir: Path, formats: Iterable[str]
     """Write <out_dir>/<YYYY-MM-DD>/<pl>_<HHMMSS>.{json,md,csv,html}; return paths."""
     ts = datetime.fromisoformat(report.generated_at)
     day_dir = out_dir / report.date
-    day_dir.mkdir(parents=True, exist_ok=True)
+    secure_io.ensure_private_dir(day_dir, owned_root=day_dir)
     stem = f"{report.prefix_list_id}_{ts.strftime('%H%M%S')}"
     paths: list[Path] = []
     for fmt in formats:
@@ -908,7 +910,7 @@ def write_report(report: PrefixListReport, out_dir: Path, formats: Iterable[str]
             raise SystemExit(f"Unknown report format {fmt!r}; choose from {', '.join(REPORT_FORMATS)}")
         path = day_dir / f"{stem}.{fmt}"
         text = render_html_report(report, theme) if fmt == "html" else RENDERERS[fmt](report)
-        path.write_text(text, encoding="utf-8")
+        secure_io.write_private_text(path, text)
         paths.append(path)
     return paths
 

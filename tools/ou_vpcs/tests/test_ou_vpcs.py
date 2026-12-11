@@ -1,5 +1,7 @@
 """OU -> accounts (Organizations, via moto), account -> profile, profile -> VPCs (fakes), and the owner map."""
 import json
+import os
+import stat
 
 import boto3
 import pytest
@@ -96,8 +98,14 @@ def test_profile_by_account_never_excluded(aws_config, monkeypatch):
         core.resolve_profile(C)
     assert core.resolve_profile(C, preferred="c2") == "c2"
     assert core.resolve_profile(C, overrides={C: "c1"}) == "c1"
+    # the override can't re-enable -ro / -adm: it only adds suffixes
     monkeypatch.setenv("OU_VPCS_PROFILE_EXCLUDE_SUFFIXES", "-priv,-cpar")
-    assert core.resolve_profile(A) == "a-ro"  # single read-only one wins over a-adm / a-admin
+    assert core.resolve_profile(A) == "a-admin"
+    for blank in ("", " , "):  # and a blank one never switches the guard off
+        monkeypatch.setenv("OU_VPCS_PROFILE_EXCLUDE_SUFFIXES", blank)
+        assert core.resolve_profile(A) == "a-admin"
+        with pytest.raises(LookupError, match="no profile"):
+            core.resolve_profile(B)
 
 
 def test_excluded_suffixes_ignore_case(aws_config, monkeypatch):
@@ -331,3 +339,17 @@ def test_cli_accepts_org_id_and_rejects_another_org(org, aws_config, capsys):
     assert {r["account"] for r in json.loads(out)} == {ids["app"], ids["web"]}
     rc, out = run(org, aws_config, capsys, "--ou", "o-zzzzzzzzzz", "--no-cache")
     assert rc == 2 and out == ""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_owner_map_file_and_new_directory_are_private(tmp_path):
+    path = tmp_path / "cache" / "owners.json"
+    cache = VpcOwnerCache(path)
+    cache.put("us-east-1", "vpc-1", A, "ou_vpcs")
+    old = os.umask(0o022)
+    try:
+        cache.save()
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(path.parent).st_mode) == 0o700

@@ -3,7 +3,9 @@ import datetime as dt
 import html
 import ipaddress
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -620,18 +622,22 @@ def test_profile_account_map(tmp_path):
     cfg.write_text("""
 [default]
 region = us-east-1
-[profile net-ro]
+[profile net-view]
 sso_account_id = 111122223333
-[profile app-ro]
+[profile app-view]
 role_arn = arn:aws:iam::444455556666:role/ReadOnly
 [profile app-priv]
 sso_account_id = 444455556666
 [profile x-cpar]
 role_arn = arn:aws:iam::777788889999:role/Admin
+[profile app-ADM]
+sso_account_id = 444455556666
+[profile net-ro]
+sso_account_id = 111122223333
 [sso-session corp]
 sso_region = us-east-1
 """)
-    assert core.profile_account_map(str(cfg)) == {"111122223333": ["net-ro"], "444455556666": ["app-ro"]}
+    assert core.profile_account_map(str(cfg)) == {"111122223333": ["net-view"], "444455556666": ["app-view"]}
 
 
 def test_parse_account_profiles():
@@ -643,14 +649,14 @@ def test_parse_account_profiles():
 
 def test_sessions_resolve_profiles(tmp_path, monkeypatch):
     cfg = tmp_path / "config"
-    cfg.write_text("[profile app-ro]\nsso_account_id = 444455556666\n")
+    cfg.write_text("[profile app-view]\nsso_account_id = 444455556666\n")
     made = []
     monkeypatch.setattr(core, "get_session", lambda profile, region: made.append(profile) or ("s", profile))
     s = core.Sessions("me", "us-east-1", {"777788889999": "manual"}, config_file=str(cfg))
     s._caller = "111122223333"
     assert s.for_account("111122223333") == ("s", "me")
     assert s.for_account("777788889999") == ("s", "manual")
-    assert s.for_account("444455556666") == ("s", "app-ro")
+    assert s.for_account("444455556666") == ("s", "app-view")
     assert s.for_account("000000000000") is None
     assert s.for_account(None) == ("s", "me")
 
@@ -729,3 +735,27 @@ def test_cli_aws_error(monkeypatch):
     monkeypatch.setattr(core, "collect", boom)
     monkeypatch.setattr(core.Sessions, "__init__", lambda self, *a, **k: setattr(self, "region", "us-east-1"))
     assert dx_route.main(["--region", "us-east-1", "--no-report", "show", "ip", "bgp"]) == 1
+
+
+# ---------- output permissions ----------
+
+def _mode(p) -> int:
+    return stat.S_IMODE(os.stat(p).st_mode)
+
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+
+
+@posix_only
+def test_cli_outputs_are_private(bundle, tmp_path):
+    f = tmp_path / "b.json"
+    f.write_text(json.dumps(bundle))
+    out, js = tmp_path / "new" / "r.html", tmp_path / "new2" / "r.json"
+    old = os.umask(0o022)
+    try:
+        assert dx_route.main(["--from-json", str(f), "-o", str(out), "--json-out", str(js), "show", "ip", "bgp",
+                              "10.20.30.0/24"]) == 0
+    finally:
+        os.umask(old)
+    assert _mode(out) == 0o600 and _mode(js) == 0o600
+    assert _mode(out.parent) == 0o700 and _mode(js.parent) == 0o700

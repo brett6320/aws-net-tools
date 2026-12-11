@@ -27,6 +27,9 @@ from typing import Any, Iterable, Sequence
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
+import secure_io  # noqa: E402
+
 from lib.aws_common import (  # noqa: E402
     AccountContext,
     ClientError,
@@ -127,9 +130,9 @@ def utcnow() -> dt.datetime:
 
 
 def write_json(path: Path, data: Any) -> None:
-    """Write via a temp file and rename, so an overwritten current copy is never left half-written."""
+    """Owner-only (0600), via a temp file and rename, so an overwritten current copy is never left half-written."""
     tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, default=str) + "\n")
+    secure_io.write_private_text(tmp, json.dumps(data, indent=2, default=str) + "\n")
     os.replace(tmp, path)
 
 
@@ -162,7 +165,9 @@ def run_backup(args: argparse.Namespace) -> int:
     # Current: <account>/<zone-id>_<name>.json, overwritten by every backup of that zone.
     current_dir = Path(args.backup_dir).expanduser() / account
     out_dir = current_dir / stamp
-    out_dir.mkdir(parents=True, exist_ok=False)
+    secure_io.ensure_private_dir(current_dir, owned_root=current_dir)
+    out_dir.mkdir(mode=0o700)                       # still raises FileExistsError if it exists
+    secure_io.ensure_private_dir(out_dir, owned_root=out_dir)
     summary = []
     current: list[tuple[str, dict[str, Any]]] = []
     for z in full:
@@ -531,8 +536,7 @@ def run_restore_plan(args: argparse.Namespace) -> int:
     script = RestorePlan(backups, into, phz_profile, vpc_profiles).build()
     if args.out:
         out = Path(args.out)
-        out.write_text(script)
-        out.chmod(0o700)
+        secure_io.write_private_text(out, script, executable=True)
         log.info("Wrote %s", out)
     else:
         sys.stdout.write(script)
@@ -564,8 +568,7 @@ def write_reports(backups: Sequence[dict[str, Any]], source: str, reports_dir: s
         page = render_html([b], [script], source, generated)
         targets = [Path(out)] if out else list(report_paths(b, reports_dir, now))
         for t in targets:
-            t.parent.mkdir(parents=True, exist_ok=True)
-            t.write_text(page, encoding="utf-8")
+            secure_io.write_private_text(t, page)
         log.info("Report: %s", targets[0])
         written.append(targets[0])
     return written
