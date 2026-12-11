@@ -111,13 +111,29 @@ def zone_backup(route53, z: Zone, account: str, owners: dict[str, str], authoriz
     }
 
 
-def zone_filename(zone: dict[str, Any]) -> str:
+def zone_filename(zone: dict[str, Any], stamp: str | None = None) -> str:
+    """<zone-id>_<name>.json, or <zone-id>_<name>_<stamp>.json for the archive copy."""
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", zone["name"]) or "root"
-    return f"{zone['id']}_{safe}.json"
+    return f"{zone['id']}_{safe}{'_' + stamp if stamp else ''}.json"
+
+
+def manifest_filename(stamp: str | None = None) -> str:
+    return f"{Path(MANIFEST).stem}_{stamp}.json" if stamp else MANIFEST
+
+
+def is_manifest(path: Path) -> bool:
+    return path.name == MANIFEST or (path.name.startswith(Path(MANIFEST).stem + "_") and path.suffix == ".json")
+
+
+def utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
 
 
 def write_json(path: Path, data: Any) -> None:
-    secure_io.write_private_text(path, json.dumps(data, indent=2, default=str) + "\n")
+    """Owner-only (0600), via a temp file and rename, so an overwritten current copy is never left half-written."""
+    tmp = path.with_name(f".{path.name}.tmp")
+    secure_io.write_private_text(tmp, json.dumps(data, indent=2, default=str) + "\n")
+    os.replace(tmp, path)
 
 
 def run_backup(args: argparse.Namespace) -> int:
@@ -142,18 +158,24 @@ def run_backup(args: argparse.Namespace) -> int:
     if cache is not None:
         cache.save()
 
-    now = dt.datetime.now(dt.timezone.utc)
+    now = utcnow()
     taken_at = now.isoformat(timespec="seconds")
-    out_dir = Path(args.backup_dir).expanduser() / account / now.strftime(STAMP)
-    secure_io.ensure_private_dir(out_dir.parent, owned_root=out_dir.parent)
+    stamp = now.strftime(STAMP)
+    # Archive: <account>/<stamp>/<zone-id>_<name>_<stamp>.json, never overwritten.
+    # Current: <account>/<zone-id>_<name>.json, overwritten by every backup of that zone.
+    current_dir = Path(args.backup_dir).expanduser() / account
+    out_dir = current_dir / stamp
+    secure_io.ensure_private_dir(current_dir, owned_root=current_dir)
     out_dir.mkdir(mode=0o700)                       # still raises FileExistsError if it exists
     secure_io.ensure_private_dir(out_dir, owned_root=out_dir)
     summary = []
+    current: list[tuple[str, dict[str, Any]]] = []
     for z in full:
         auths = list_authorizations(route53, z.zone_id) if not args.no_authorizations else []
         data = zone_backup(route53, z, account, owners, auths, taken_at)
-        name = zone_filename(data["zone"])
+        name = zone_filename(data["zone"], stamp)
         write_json(out_dir / name, data)
+        current.append((zone_filename(data["zone"]), data))
         unknown = sum(1 for v in data["vpcs"] if not v["owner"])
         summary.append({
             "zone_id": z.zone_id, "name": z.name, "records": len(data["records"]), "vpcs": len(z.vpcs),
@@ -161,16 +183,24 @@ def run_backup(args: argparse.Namespace) -> int:
         })
         if unknown:
             log.warning("%s (%s): %d VPC owner(s) unknown; restore-plan will ask for a profile for each", z.zone_id, z.name, unknown)
-    write_json(out_dir / MANIFEST, {"format": FORMAT, "taken_at": taken_at, "account": account, "zones": summary})
+    manifest = {"format": FORMAT, "taken_at": taken_at, "account": account, "zones": summary}
+    write_json(out_dir / manifest_filename(stamp), manifest)
+    # Only once the whole archive is written, so a failed run leaves the current copies as they were.
+    for fname, data in current:
+        write_json(current_dir / fname, data)
+    write_json(current_dir / MANIFEST, {**manifest, "archive": stamp,
+                                        "zones": [{**s, "file": f} for s, (f, _) in zip(summary, current)]})
     reports: list[Path] = []
     if not args.no_html:
         reports = write_reports(load_zone_backups(resolve_backup(str(out_dir), out_dir, None), []), str(out_dir), args.reports_dir, None, args)
     if args.json:
-        json.dump({"backup": str(out_dir), "reports": [str(r) for r in reports], "zones": summary}, sys.stdout, indent=2)
+        json.dump({"backup": str(out_dir), "current": str(current_dir), "reports": [str(r) for r in reports], "zones": summary},
+                  sys.stdout, indent=2)
         sys.stdout.write("\n")
     else:
         render(summary, ["zone_id", "name", "records", "vpcs", "unknown_owners", "tags", "authorizations"], "table")
         print(f"\nBackup: {out_dir}")
+        print(f"Current: {current_dir}")
         for r in reports:
             print(f"Report: {r}")
     log.info("Backed up %d zone(s) to %s", len(summary), out_dir)
@@ -203,7 +233,7 @@ def resolve_backup(spec: str, root: Path, account: str | None) -> list[Path]:
         return [spec_path]
     if not spec_path.is_dir():
         raise LookupError(f"Backup {spec} not found")
-    files = sorted(p for p in spec_path.glob("*.json") if p.name != MANIFEST)
+    files = sorted(p for p in spec_path.glob("*.json") if not is_manifest(p))
     if not files:
         raise LookupError(f"No zone backups in {spec_path}")
     return files

@@ -56,7 +56,47 @@ def test_backup_records_tags_and_associations(env, capsys):
     assert data["tags"] == {"Owner": "net"}
     assert {(v["vpc_id"], v["owner"]) for v in data["vpcs"]} == {(env["hub"], ACCT), (env["spoke"], ACCT)}
     assert {(r["Name"], r["Type"]) for r in data["records"]} >= {("db.corp.internal.", "A"), ("corp.internal.", "SOA")}
-    assert json.loads((pb.Path(out["backup"]) / pb.MANIFEST).read_text())["account"] == ACCT
+    stamp = pb.Path(out["backup"]).name
+    assert out["zones"][0]["file"].endswith(f"_{stamp}.json")
+    assert json.loads((pb.Path(out["backup"]) / f"manifest_{stamp}.json").read_text())["account"] == ACCT
+
+
+def test_backup_writes_archive_and_current_copies(env, capsys, monkeypatch):
+    first = backup(env, capsys)
+    current = pb.Path(first["current"])
+    assert current == env["root"] / ACCT
+    cur_file = current / f"{env['zone']}_corp.internal.json"
+    assert json.loads(cur_file.read_text())["taken_at"] == json.loads(
+        (pb.Path(first["backup"]) / first["zones"][0]["file"]).read_text())["taken_at"]
+    manifest = json.loads((current / pb.MANIFEST).read_text())
+    assert manifest["archive"] == pb.Path(first["backup"]).name
+    assert manifest["zones"][0]["file"] == cur_file.name
+
+    # a later run (new timestamp) adds an archive and overwrites the current copy
+    later = pb.dt.datetime(2099, 1, 2, 3, 4, 5, tzinfo=pb.dt.timezone.utc)
+    monkeypatch.setattr(pb, "utcnow", lambda: later)
+    env["r53"].change_resource_record_sets(HostedZoneId=env["zone"], ChangeBatch={"Changes": [
+        {"Action": "CREATE", "ResourceRecordSet": {"Name": "new.corp.internal.", "Type": "A", "TTL": 60,
+                                                    "ResourceRecords": [{"Value": "10.0.0.6"}]}}]})
+    second = backup(env, capsys)
+    assert pb.Path(second["backup"]).name == "20990102T030405Z"
+    assert (pb.Path(second["backup"]) / f"{env['zone']}_corp.internal_20990102T030405Z.json").is_file()
+    assert (pb.Path(first["backup"]) / first["zones"][0]["file"]).is_file()  # old archive kept
+    assert "new.corp.internal." in {r["Name"] for r in json.loads(cur_file.read_text())["records"]}
+    assert not list(current.glob(".*.tmp"))
+
+    # restore-plan reads the current copies and the archives, skipping the manifests
+    for spec in (str(current), "latest", "previous"):
+        assert pb.main(["restore-plan", spec, "--backup-dir", str(env["root"]), "-q"]) == 0
+        assert "create-hosted-zone --name corp.internal." in capsys.readouterr().out
+
+    # a run that fails part-way leaves the current copies as they were
+    before = cur_file.read_text()
+    monkeypatch.setattr(pb, "utcnow", lambda: later + pb.dt.timedelta(hours=1))
+    monkeypatch.setattr(pb, "list_authorizations", lambda route53, zone_id: (_ for _ in ()).throw(ValueError("boom")))
+    assert pb.main(["backup", "--backup-dir", str(env["root"]), "--no-html", "--no-owner-cache", "-q"]) == 2
+    assert cur_file.read_text() == before
+    assert json.loads((current / pb.MANIFEST).read_text())["archive"] == "20990102T030405Z"
 
 
 def test_backup_public_zone_rejected(env, capsys):
