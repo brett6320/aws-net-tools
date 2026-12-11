@@ -24,3 +24,5 @@ stats.json
 vpc-owners*.json
 # local alarm name lists for cw_alarm_history --alarms-file
 alarm_sets/
+
+**/.local/
