@@ -13,7 +13,7 @@ All tools are **read-only**: they never change AWS resources. `phz_assoc`, `phz_
 | [`phz_review`](phz_review/README.md) | List PHZs and their VPCs; find PHZs associated with a VPC (`by-vpc`) and VPCs associated with a PHZ (`by-zone`). `-o html` writes an interactive report with a planner for moving VPCs to a different PHZ |
 | [`phz_assoc`](phz_assoc/README.md) | Generate AWS CLI commands to associate / disassociate PHZs and VPCs, including cross-account authorizations |
 | [`phz_backup`](phz_backup/README.md) | Back up PHZs (records, tags, VPC associations, pending authorizations) with an HTML report, and generate an AWS CLI script that restores a zone for emergency use |
-| [`phz_match`](phz_match/README.md) | Map the VPCs in a workload account to the shared VPC endpoint PHZs in a shared services account: which pairs are associated, authorized, missing or in conflict; `--plan` writes the association script for the missing ones |
+| [`phz_match`](phz_match/README.md) | Map the VPCs in a workload account to the shared VPC endpoint PHZs in a shared services account: which pairs are associated, authorized, missing or in conflict; `--plan` writes the association script for the missing ones. `-o html` writes a report with a coverage matrix per Region |
 
 All tools are Python 3.11+ / boto3.
 

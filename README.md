@@ -4,7 +4,7 @@
 
 Command-line tools for investigating AWS networks: tracing paths, finding who owns an address, showing which
 Direct Connect path AWS prefers, backing up Direct Connect configuration, reviewing firewall policy, security groups, NACLs and prefix lists, running centralized VPC endpoints, finding which applications live in each VPC, and capturing CloudWatch alarm state history. All but the
-`vpce`, `ou_vpcs`, `vpc_participants`, `name_tag_sync`, `phz_assoc` and `aws_cli_logger` tools write self-contained HTML reports you can share or attach to a ticket (`phz_review` with `-o html`).
+`vpce`, `ou_vpcs`, `vpc_participants`, `name_tag_sync`, `phz_assoc` and `aws_cli_logger` tools write self-contained HTML reports you can share or attach to a ticket (`phz_review` and `phz_match` with `-o html`).
 
 ## Tools
 
@@ -125,7 +125,7 @@ Where each tool writes, and what it expects:
 | `aws_cli_logger` | log files in `~/.aws/logs/` (or `AWS_LOG_DIR`) | `AWS_LOG_` | the real `aws` command's exit code (130 if interrupted) |
 | `proxy_inventory` | HTML in `reports/<scope>/` (latest), with timestamped copies in `reports/<date>/<scope>/`; optional JSON | `PROXY_INV_` | 0 ok, 2 bad input, 3 accounts skipped |
 | `vpce/*` | stdout: table, JSON or CSV | `VPCE_` | 0 ok, 1 error, 2 bad input |
-| `phz/*` | stdout: table, JSON or CSV; `phz_review -o html`: HTML in `reports/<account>/` (latest), with timestamped copies in `reports/<date>/<account>/` (`phz_assoc`: shell script or JSON plan; `phz_match --plan`: shell script); `phz_backup`: JSON backups in `backups/phz/<account>/` (latest), with timestamped copies in `backups/phz/<account>/<timestamp>/` with one HTML report per zone in `reports/<account>/` (latest) and `reports/<date>/<account>/`, restore plan: shell script | `VPCE_` | 0 ok, 1 error, 2 bad input |
+| `phz/*` | stdout: table, JSON or CSV; `phz_review -o html`: HTML in `reports/<account>/` (latest), with timestamped copies in `reports/<date>/<account>/` (`phz_assoc`: shell script or JSON plan; `phz_match -o html`: `reports/<vpc account>/phz-match_<phz account>.html` with the same timestamped copies, `--plan`: shell script); `phz_backup`: JSON backups in `backups/phz/<account>/` (latest), with timestamped copies in `backups/phz/<account>/<timestamp>/` with one HTML report per zone in `reports/<account>/` (latest) and `reports/<date>/<account>/`, restore plan: shell script | `VPCE_` | 0 ok, 1 error, 2 bad input |
 
 The `reports/` and `backups/` roots are relative to the current directory and are git-ignored.
 

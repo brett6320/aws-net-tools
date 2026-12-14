@@ -38,8 +38,9 @@ Accounts and credentials work as in the rest of the suite (see the [suite README
 | `--vpc-region REGION` | Regions to read VPCs from (repeatable / comma-separated; default `--region`) |
 | `--vpc ID`, `--vpc-tag K=V`, `--exclude-vpc-tag K=V` | Limit the workload VPCs |
 | `--any-region` | Pair VPCs with endpoint PHZs in every Region. Cross-Region association works when routing to the hub exists; the note shows the endpoint's Region |
-| `--status S[,S]` | Only show these statuses, e.g. `--status missing,conflict` |
-| `-o table\|json\|csv`, `--json` | Output format. Table rows that aren't `associated` are highlighted on a terminal (`NO_COLOR` turns this off). JSON/CSV add the VPC account and endpoint IDs |
+| `--status S[,S]` | Only show these statuses, e.g. `--status missing,conflict`. Ignored by `-o html`, which holds every pair and filters in the page |
+| `-o table\|json\|csv\|html`, `--json` | Output format. Table rows that aren't `associated` are highlighted on a terminal (`NO_COLOR` turns this off). JSON/CSV add the VPC account and endpoint IDs. `html` writes a report file, see [HTML report](#html-report) |
+| `--out FILE` / `--reports-dir DIR` | html: where the report goes (see below; `--reports-dir` env `VPCE_REPORTS_DIR`) |
 | `--plan FILE` | Write an AWS CLI script (same format as [`phz_assoc`](../phz_assoc/README.md)) that associates every `missing` and `authorized` pair, including the cross-account authorization steps. `conflict` pairs are listed as `# SKIP` comments with the reason |
 | `--keep-authorization` | `--plan`: don't delete the cross-account authorizations after associating |
 | `--cli-vpc-profile` / `--cli-phz-profile` | `--plan`: profile names written into the commands. Default: `--vpc-profile` / `--phz-profile`, or `--profile` when no role is assumed. Derived profiles are never written into the script |
@@ -60,6 +61,22 @@ VPC_REGION  VPC_ID                 VPC_NAME  ZONE_ID          ZONE_NAME         
 us-east-1   vpc-0123456789abcdef0  app-prod  Z0123456789ABC   kms.us-east-1.amazonaws.com  conflict    VPC has its own endpoint with private DNS for kms.us-east-1.amazonaws.com (zone Z0FEDCBA987654)
 us-east-1   vpc-0123456789abcdef0  app-prod  Z0AAAAAAAAAAAAA  ssm.us-east-1.amazonaws.com  missing
 us-west-2   vpc-0fedcba9876543210  app-dr    Z0BBBBBBBBBBBBB  sts.us-west-2.amazonaws.com  authorized  authorization exists; VPC owner must associate
+```
+
+## HTML report
+
+`-o html` writes a self-contained report (no external resources, dark/light toggle, same look as the `phz_review` report) and prints its path:
+
+- **summary cards**: workload VPCs, endpoint PHZs and a count per status
+- **coverage**: one matrix per Region, a row per workload VPC and a column per endpoint service (`ssm`, `sts`, `ecr.api`, …), each cell colored by status. Hover a cell for the zone and note; click it to list that VPC's pairs
+- **pairs**: every VPC × PHZ row, sortable, with a status filter and search
+- **endpoint PHZs**: each zone with its Region, endpoints, hub VPC and association / authorization counts
+- **association script**: the same script `--plan` writes, with Copy and Download buttons. Nothing runs from the page
+
+The report is written to `reports/<vpc account>/phz-match_<phz account>.html` (overwritten each run), with a timestamped copy in `reports/<YYYY-MM-DD>/<vpc account>/`. `--out FILE` writes it to FILE instead, with the timestamped copy next to it. Files are owner-only (`0600`).
+
+```bash
+python phz_match.py --vpc-profile workload --phz-profile shared-services --vpc-region us-east-1,us-west-2 -o html
 ```
 
 To resolve a `conflict` caused by a local endpoint, turn off private DNS on that endpoint (or delete it) before associating the shared PHZ.
