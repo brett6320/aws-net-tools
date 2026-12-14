@@ -138,7 +138,9 @@ def zone_endpoints(route53, zone_id: str) -> dict[str, str]:
 def describe_hub_endpoints(sessions: AccountSessions, account: str, zones: Sequence[EndpointZone]) -> None:
     """Fill hub VPC / service name from the endpoints, where the PHZ account can see them.
 
-    Filters (not VpcEndpointIds) so an endpoint in another account doesn't fail the batch.
+    Lists every endpoint the account can see in each Region and matches the IDs locally:
+    VpcEndpointIds fails the whole call if one ID is in another account, and EC2 rejects a
+    vpc-endpoint-id filter with InvalidFilter.
     """
     by_region: dict[str, set[str]] = {}
     for z in zones:
@@ -148,12 +150,9 @@ def describe_hub_endpoints(sessions: AccountSessions, account: str, zones: Seque
     for region, ids in sorted(by_region.items()):
         try:
             ec2 = sessions.client("ec2", account, region)
-            ids_l = sorted(ids)
-            for i in range(0, len(ids_l), 200):
-                for page in ec2.get_paginator("describe_vpc_endpoints").paginate(
-                    Filters=[{"Name": "vpc-endpoint-id", "Values": ids_l[i : i + 200]}]
-                ):
-                    for ep in page.get("VpcEndpoints", []):
+            for page in ec2.get_paginator("describe_vpc_endpoints").paginate():
+                for ep in page.get("VpcEndpoints", []):
+                    if ep["VpcEndpointId"] in ids:
                         found[ep["VpcEndpointId"]] = ep
         except ClientError as e:
             log.warning("Cannot describe endpoints in %s (%s): hub VPCs unknown there", region, e.response["Error"]["Code"])

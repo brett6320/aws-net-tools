@@ -176,14 +176,6 @@ def env(monkeypatch):
                                 "DNSName": f"{vpce}-abcdefgh.ssm.us-east-1.vpce.amazonaws.com"},
             }}]},
         )
-
-        # moto doesn't implement the vpc-endpoint-id filter; look the endpoints up by ID instead
-        def hub_endpoints(sessions, account, zones):
-            eps = ec2.describe_vpc_endpoints(VpcEndpointIds=[v for z in zones for v in z.endpoints])["VpcEndpoints"]
-            for z in zones:
-                z.hub_vpcs |= {e["VpcId"] for e in eps if e["VpcEndpointId"] in z.endpoints}
-
-        monkeypatch.setattr(pm, "describe_hub_endpoints", hub_endpoints)
         yield {"hub": hub, "spoke": spoke, "ssm": ssm, "plain": plain, "r53": r53}
 
 
