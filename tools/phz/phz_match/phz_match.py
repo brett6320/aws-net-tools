@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Map workload VPCs to the shared VPC endpoint PHZs in a shared services account.
+
+Centralized endpoint pattern: a hub VPC in the shared services (PHZ) account hosts
+interface endpoints with private DNS disabled, and one private hosted zone per service
+DNS name (e.g. ``ssm.us-east-1.amazonaws.com``) aliases the service name to the endpoint.
+Workload VPCs resolve the service through the endpoint once they are associated with
+that PHZ.
+
+This tool reads both accounts and reports, for every workload VPC x endpoint PHZ pair
+(same Region by default), whether the VPC is associated, authorized (waiting for the
+VPC owner to associate), missing, or in conflict (the VPC is already associated with a
+different zone of the same name, such as its own endpoint's private DNS zone).
+``--plan FILE`` writes the phz_assoc-style AWS CLI script for the missing pairs.
+
+Read-only: it never changes AWS resources.
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phz_assoc"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
+import secure_io  # noqa: E402
+
+from lib.aws_common import (  # noqa: E402
+    AccountContext,
+    AccountSessions,
+    ClientError,
+    VpcRef,
+    add_account_args,
+    add_common_args,
+    add_output_args,
+    configure_logging,
+    log_client_error,
+    normalize_zone_id,
+    parse_tag_filters,
+    parse_vpc_refs,
+    render,
+    split_csv,
+    tags_match,
+    tags_to_dict,
+    zone_name,
+)
+from lib.route53_helpers import Zone, list_authorizations, load_vpcs, select_zones, zones_by_vpc  # noqa: E402
+
+import phz_assoc  # noqa: E402
+from botocore.exceptions import BotoCoreError  # noqa: E402
+
+log = logging.getLogger("phz_match")
+
+ASSOCIATED = "associated"
+AUTHORIZED = "authorized"
+MISSING = "missing"
+CONFLICT = "conflict"
+NO_COVERAGE = "no-coverage"
+STATUSES = (ASSOCIATED, AUTHORIZED, MISSING, CONFLICT, NO_COVERAGE)
+PLANNED = (MISSING, AUTHORIZED)
+
+VPCE_ID_RE = re.compile(r"^(vpce-[0-9a-f]{8,17})(?:-|$)")
+REGION_RE = re.compile(r"^[a-z]{2}(?:-gov|-iso[a-z]*)?-[a-z]+-\d+$")
+VPCE_SERVICE = "vpce.amazonaws.com"
+
+
+# --------------------------------------------------------------------------- endpoint PHZ detection
+
+
+def parse_vpce_target(name: str) -> tuple[str, str] | None:
+    """(vpce_id, region) for an interface endpoint DNS name, else None.
+
+    Handles trailing dots, case, wildcard (``*.vpce-...``) and zonal names, multi-label
+    service names (``ecr.dkr``) and the China partition (``.vpce.amazonaws.com.cn``).
+    """
+    n = name.strip().lower().rstrip(".")
+    n = n.removeprefix("*.")
+    labels = n.split(".")
+    try:
+        i = len(labels) - 1 - labels[::-1].index("vpce")
+    except ValueError:
+        return None
+    if labels[i + 1 : i + 3] != ["amazonaws", "com"] or labels[i + 3 :] not in ([], ["cn"]) or i < 2:
+        return None
+    region = labels[i - 1]
+    m = VPCE_ID_RE.match(labels[0])
+    if not m or not REGION_RE.match(region):
+        return None
+    return m.group(1), region
+
+
+def record_targets(record: dict[str, Any]) -> list[str]:
+    """DNS names a record points at: alias target (A/AAAA) or CNAME values."""
+    if record.get("AliasTarget"):
+        return [record["AliasTarget"]["DNSName"]]
+    if record.get("Type") == "CNAME":
+        return [rr["Value"] for rr in record.get("ResourceRecords", [])]
+    return []
+
+
+@dataclass
+class EndpointZone:
+    zone_id: str
+    name: str
+    endpoints: dict[str, str] = field(default_factory=dict)  # vpce_id -> region
+    associated: set[tuple[str, str]] = field(default_factory=set)  # (region, vpc_id)
+    authorized: set[tuple[str, str]] = field(default_factory=set)
+    hub_vpcs: set[str] = field(default_factory=set)
+    services: set[str] = field(default_factory=set)
+
+    @property
+    def regions(self) -> set[str]:
+        return set(self.endpoints.values())
+
+
+def zone_endpoints(route53, zone_id: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for page in route53.get_paginator("list_resource_record_sets").paginate(HostedZoneId=zone_id):
+        for rec in page["ResourceRecordSets"]:
+            if rec.get("Type") not in ("A", "AAAA", "CNAME"):
+                continue
+            for target in record_targets(rec):
+                hit = parse_vpce_target(target)
+                if hit:
+                    out[hit[0]] = hit[1]
+    return out
+
+
+def describe_hub_endpoints(sessions: AccountSessions, account: str, zones: Sequence[EndpointZone]) -> None:
+    """Fill hub VPC / service name from the endpoints, where the PHZ account can see them.
+
+    Filters (not VpcEndpointIds) so an endpoint in another account doesn't fail the batch.
+    """
+    by_region: dict[str, set[str]] = {}
+    for z in zones:
+        for vid, region in z.endpoints.items():
+            by_region.setdefault(region, set()).add(vid)
+    found: dict[str, dict[str, Any]] = {}
+    for region, ids in sorted(by_region.items()):
+        try:
+            ec2 = sessions.client("ec2", account, region)
+            ids_l = sorted(ids)
+            for i in range(0, len(ids_l), 200):
+                for page in ec2.get_paginator("describe_vpc_endpoints").paginate(
+                    Filters=[{"Name": "vpc-endpoint-id", "Values": ids_l[i : i + 200]}]
+                ):
+                    for ep in page.get("VpcEndpoints", []):
+                        found[ep["VpcEndpointId"]] = ep
+        except ClientError as e:
+            log.warning("Cannot describe endpoints in %s (%s): hub VPCs unknown there", region, e.response["Error"]["Code"])
+    for z in zones:
+        for vid in z.endpoints:
+            ep = found.get(vid)
+            if ep:
+                z.hub_vpcs.add(ep["VpcId"])
+                z.services.add(ep.get("ServiceName", ""))
+            else:
+                log.debug("Endpoint %s (zone %s) not visible from account %s", vid, z.name, account)
+
+
+def gather_zones(sessions: AccountSessions, account: str, args: argparse.Namespace) -> list[EndpointZone]:
+    route53 = sessions.client("route53", account)
+    zones: list[Zone] = select_zones(
+        route53,
+        args.zone,
+        args.zone_name,
+        parse_tag_filters(args.zone_tag),
+        parse_tag_filters(args.exclude_zone_tag),
+        require_selector=False,
+    )
+    out: list[EndpointZone] = []
+    for z in zones:
+        if not z.private:
+            continue
+        eps = zone_endpoints(route53, z.zone_id)
+        if not eps:
+            log.debug("Zone %s (%s): no VPC endpoint records; skipped", z.zone_id, z.name)
+            continue
+        if not z.vpcs:
+            load_vpcs(route53, z)
+        ez = EndpointZone(z.zone_id, z.name, eps, set(z.vpcs), set(list_authorizations(route53, z.zone_id)))
+        out.append(ez)
+    log.info("PHZ account %s: %d endpoint PHZ(s) of %d private zone(s) selected", account, len(out), sum(z.private for z in zones))
+    if out:
+        describe_hub_endpoints(sessions, account, out)
+    return out
+
+
+# --------------------------------------------------------------------------- workload VPCs
+
+
+@dataclass
+class WorkloadVpc:
+    vpc_id: str
+    region: str
+    account: str
+    name: str = ""
+    zones: list[dict[str, Any]] = field(default_factory=list)  # zones_by_vpc rows (any owner)
+
+
+def gather_vpcs(sessions: AccountSessions, account: str, regions: Sequence[str], args: argparse.Namespace) -> list[WorkloadVpc]:
+    wanted = set(args.vpc or [])
+    include = parse_tag_filters(args.vpc_tag)
+    exclude = parse_tag_filters(args.exclude_vpc_tag)
+    route53 = sessions.client("route53", account)
+    out: list[WorkloadVpc] = []
+    for region in regions:
+        ec2 = sessions.client("ec2", account, region)
+        shared = 0
+        filters = [{"Name": "vpc-id", "Values": sorted(wanted)}] if wanted else []
+        for page in ec2.get_paginator("describe_vpcs").paginate(Filters=filters):
+            for v in page["Vpcs"]:
+                if v["OwnerId"] != account:
+                    shared += 1  # RAM-shared: only the owner can associate it with a PHZ
+                    continue
+                tags = tags_to_dict(v.get("Tags"))
+                if not tags_match(tags, include, exclude):
+                    continue
+                out.append(WorkloadVpc(v["VpcId"], region, account, tags.get("Name", "")))
+        if shared:
+            log.info("%s: skipped %d VPC(s) shared to %s by another account (the owner must associate them)", region, shared, account)
+    if unknown := wanted - {v.vpc_id for v in out}:
+        log.warning("--vpc not found as an owned VPC in %s: %s", ", ".join(regions), ", ".join(sorted(unknown)))
+    for v in out:
+        v.zones = zones_by_vpc(route53, v.vpc_id, v.region)
+    log.info("VPC account %s: %d VPC(s) in %s", account, len(out), ", ".join(regions))
+    return out
+
+
+# --------------------------------------------------------------------------- matching
+
+
+def conflict_note(z: dict[str, Any]) -> str:
+    owner = z.get("zone_owner") or "?"
+    if owner == VPCE_SERVICE:
+        return f"VPC has its own endpoint with private DNS for {z['zone_name']} (zone {z['zone_id']})"
+    return f"VPC is already associated with {z['zone_id']} {z['zone_name']} (owner {owner})"
+
+
+def match(vpcs: Sequence[WorkloadVpc], zones: Sequence[EndpointZone], any_region: bool = False) -> list[dict[str, Any]]:
+    """Pure: one row per (workload VPC, endpoint PHZ) pair, plus a no-coverage row for VPCs with no candidate PHZ."""
+    hubs = {v for z in zones for v in z.hub_vpcs}
+    rows: list[dict[str, Any]] = []
+    for v in vpcs:
+        if v.vpc_id in hubs:
+            log.info("Skipping %s: it hosts the shared endpoints", v.vpc_id)
+            continue
+        key = (v.region, v.vpc_id)
+        base = {"vpc_account": v.account, "vpc_region": v.region, "vpc_id": v.vpc_id, "vpc_name": v.name}
+        by_name: dict[str, list[dict[str, Any]]] = {}
+        for vz in v.zones:
+            by_name.setdefault(vz["zone_name"], []).append(vz)
+        candidates = [z for z in zones if any_region or v.region in z.regions]
+        claimed: dict[str, str] = {}  # zone name -> zone planned/associated for this VPC (one per name)
+        if not candidates:
+            rows.append({**base, "zone_id": "", "zone_name": "", "endpoints": [], "status": NO_COVERAGE,
+                         "note": f"no endpoint PHZ for {v.region}"})
+            continue
+        for z in sorted(candidates, key=lambda z: (z.name, v.region not in z.regions, z.zone_id)):
+            note = ""
+            if key in z.associated:
+                status = ASSOCIATED
+            elif others := [o for o in by_name.get(z.name, []) if o["zone_id"] != z.zone_id]:
+                status, note = CONFLICT, "; ".join(conflict_note(o) for o in others)
+            elif z.name in claimed:
+                status, note = CONFLICT, f"another endpoint PHZ with this name ({claimed[z.name]}) is listed first; a VPC can use only one"
+            elif key in z.authorized:
+                status, note = AUTHORIZED, "authorization exists; VPC owner must associate"
+            else:
+                status = MISSING
+            if status != CONFLICT:
+                claimed.setdefault(z.name, z.zone_id)
+            if status != CONFLICT and v.region not in z.regions:
+                note = "; ".join(filter(None, [note, f"endpoint in {', '.join(sorted(z.regions))}"]))
+            rows.append({**base, "zone_id": z.zone_id, "zone_name": z.name,
+                         "endpoints": sorted(z.endpoints), "status": status, "note": note})
+    return rows
+
+
+# --------------------------------------------------------------------------- plan
+
+
+def build_plan(rows: Sequence[dict[str, Any]], zones: Sequence[EndpointZone], phz_account: str,
+               keep_authorization: bool = False) -> list[phz_assoc.Step]:
+    """phz_assoc steps for missing/authorized pairs; conflicts are kept as skipped steps with the reason."""
+    by_id = {z.zone_id: z for z in zones}
+    steps: list[phz_assoc.Step] = []
+    for r in rows:
+        if r["status"] not in PLANNED + (CONFLICT,):
+            continue
+        z = by_id[r["zone_id"]]
+        if r["status"] == CONFLICT:
+            steps.append(phz_assoc.Step(
+                action=phz_assoc.ASSOCIATE, side="vpc", account=r["vpc_account"], zone_id=z.zone_id, zone_name=z.name,
+                vpc_id=r["vpc_id"], vpc_region=r["vpc_region"], skipped=f"conflict: {r['note']}",
+            ))
+            continue
+        state = phz_assoc.ZoneState(z.zone_id, z.name, set(z.associated), set(z.authorized))
+        ref = VpcRef(r["vpc_id"], r["vpc_region"], r["vpc_account"])
+        steps.extend(phz_assoc.build_plan("associate", [state], [ref], phz_account, keep_authorization=keep_authorization))
+    steps.sort(key=lambda s: s.phase)
+    return steps
+
+
+def write_plan(path: str, steps: list[phz_assoc.Step], phz_account: str, vpc_profile: str | None, phz_profile: str | None) -> None:
+    for s in steps:
+        s.profile = phz_profile if s.side == "phz" else vpc_profile
+        s.cli = "" if s.skipped else phz_assoc.cli_for(s, s.profile)
+    text = phz_assoc.render_script(steps, "associate", phz_account).replace("generated by phz_assoc.py", "generated by phz_match.py")
+    secure_io.write_private_text(path, text)
+    active = sum(1 for s in steps if not s.skipped)
+    log.info("Wrote %s: %d step(s), %d skipped", path, active, len(steps) - active)
+
+
+# --------------------------------------------------------------------------- CLI
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Map workload-account VPCs to shared VPC endpoint PHZs in the shared services account (read-only)."
+    )
+    add_common_args(p)
+    add_account_args(p)
+    add_output_args(p)
+    z = p.add_argument_group("PHZ selection (PHZ account; default: every private zone with VPC endpoint records)")
+    z.add_argument("--zone", action="append", default=[], metavar="ID|ARN", help="Hosted zone ID/ARN (repeatable / comma-separated)")
+    z.add_argument("--zone-name", action="append", default=[], metavar="GLOB", help="Zone name glob, e.g. '*.us-east-1.amazonaws.com'")
+    z.add_argument("--zone-tag", action="append", metavar="KEY[=V1,V2]", help="Select PHZs by tag")
+    z.add_argument("--exclude-zone-tag", action="append", metavar="KEY[=V1,V2]", help="Exclude PHZs by tag")
+    v = p.add_argument_group("VPC selection (VPC account; default: every VPC it owns in --vpc-region)")
+    v.add_argument("--vpc-region", action="append", metavar="REGION", help="Region(s) to read VPCs from (repeatable / comma-separated; default --region)")
+    v.add_argument("--vpc", action="append", metavar="ID", help="Only these VPC IDs (repeatable / comma-separated; read in --vpc-region)")
+    v.add_argument("--vpc-tag", action="append", metavar="KEY[=V1,V2]", help="Select VPCs by tag")
+    v.add_argument("--exclude-vpc-tag", action="append", metavar="KEY[=V1,V2]", help="Exclude VPCs by tag")
+    m = p.add_argument_group("matching and output")
+    m.add_argument("--any-region", action="store_true", help="Pair VPCs with endpoint PHZs in every Region, not only their own")
+    m.add_argument("--status", action="append", metavar="STATUS", help=f"Only show these statuses (repeatable / comma-separated: {', '.join(STATUSES)})")
+    m.add_argument("--plan", metavar="FILE", help="Write an AWS CLI script that associates the missing/authorized pairs")
+    m.add_argument("--keep-authorization", action="store_true", help="--plan: don't delete cross-account authorizations afterwards")
+    m.add_argument("--cli-vpc-profile", help="--plan: profile written into VPC-owner commands")
+    m.add_argument("--cli-phz-profile", help="--plan: profile written into PHZ-owner commands")
+    return p
+
+
+COLUMNS = ["vpc_region", "vpc_id", "vpc_name", "zone_id", "zone_name", "status", "note"]
+WIDE = ["vpc_account", "vpc_region", "vpc_id", "vpc_name", "zone_id", "zone_name", "endpoints", "status", "note"]
+
+
+def parse_statuses(values: Iterable[str] | None) -> set[str] | None:
+    if not values:
+        return None
+    out = {s.lower() for raw in values for s in split_csv(raw)}
+    bad = out - set(STATUSES)
+    if bad:
+        raise ValueError(f"--status: unknown {', '.join(sorted(bad))} (choose from {', '.join(STATUSES)})")
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    configure_logging(args.verbose, args.quiet)
+    try:
+        ctx = AccountContext.from_args(args)
+        args.zone = [normalize_zone_id(z) for raw in args.zone for z in split_csv(raw)]
+        regions = list(dict.fromkeys(r for raw in (args.vpc_region or [args.region]) for r in split_csv(raw)))
+        if bad := [r for r in regions if not REGION_RE.match(r)]:
+            raise ValueError(f"--vpc-region: '{bad[0]}' is not a Region name")
+        args.vpc = [ref.vpc_id for ref in parse_vpc_refs(args.vpc or [], None, None)]
+        statuses = parse_statuses(args.status)
+        phz_side = ctx.phz_sessions()
+        vpc_side = ctx.vpc_sessions()
+        phz_account = ctx.phz_account or phz_side.caller_account
+        vpc_account = ctx.vpc_account or vpc_side.caller_account
+        zones = gather_zones(phz_side, phz_account, args)
+        if not zones:
+            raise LookupError(f"No PHZ in account {phz_account} has records pointing at a VPC endpoint")
+        vpcs = gather_vpcs(vpc_side, vpc_account, regions, args)
+    except (ValueError, LookupError, PermissionError) as e:
+        log.error("%s", e)
+        return 2
+    except ClientError as e:
+        log_client_error(e)
+        return 1
+    except BotoCoreError as e:  # no credentials, unknown profile, endpoint unreachable
+        log.error("%s", e)
+        return 1
+
+    rows = match(vpcs, zones, args.any_region)
+    if args.plan:
+        vpc_prof, phz_prof = phz_assoc.cli_profiles(args)
+        write_plan(args.plan, build_plan(rows, zones, phz_account, args.keep_authorization), phz_account, vpc_prof, phz_prof)
+    shown = [r for r in rows if statuses is None or r["status"] in statuses]
+    render(shown, WIDE if args.output != "table" else COLUMNS, args.output, highlight=lambda r: r["status"] != ASSOCIATED)
+    counts = {s: sum(r["status"] == s for r in rows) for s in STATUSES}
+    log.info("VPC %s -> PHZ %s: %s", vpc_account, phz_account, ", ".join(f"{n} {s}" for s, n in counts.items() if n) or "nothing to compare")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
