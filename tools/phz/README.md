@@ -6,13 +6,14 @@ Tools for reviewing, managing and backing up **Route 53 private hosted zones (PH
 
 The tools in this suite share the code in `lib/`. This page covers what they have in common. For the other tools in this repository, see the [repository README](../../README.md).
 
-All tools are **read-only**: they never change AWS resources. `phz_assoc`, `phz_backup restore-plan` and the `phz_review` HTML report's migration planner print the commands for you to review and run.
+All tools are **read-only**: they never change AWS resources. `phz_assoc`, `phz_match --plan`, `phz_backup restore-plan` and the `phz_review` HTML report's migration planner print the commands for you to review and run.
 
 | Tool | Purpose |
 |---|---|
 | [`phz_review`](phz_review/README.md) | List PHZs and their VPCs; find PHZs associated with a VPC (`by-vpc`) and VPCs associated with a PHZ (`by-zone`). `-o html` writes an interactive report with a planner for moving VPCs to a different PHZ |
 | [`phz_assoc`](phz_assoc/README.md) | Generate AWS CLI commands to associate / disassociate PHZs and VPCs, including cross-account authorizations |
 | [`phz_backup`](phz_backup/README.md) | Back up PHZs (records, tags, VPC associations, pending authorizations) with an HTML report, and generate an AWS CLI script that restores a zone for emergency use |
+| [`phz_match`](phz_match/README.md) | Map the VPCs in a workload account to the shared VPC endpoint PHZs in a shared services account: which pairs are associated, authorized, missing or in conflict; `--plan` writes the association script for the missing ones |
 
 All tools are Python 3.11+ / boto3.
 
@@ -88,6 +89,10 @@ python tools/phz/phz_review/phz_review.py zones --profile hub -o html
 python tools/phz/phz_backup/phz_backup.py backup --profile hub
 python tools/phz/phz_backup/phz_backup.py restore-plan latest --zone corp.internal -o corp.restore.sh
 
+# Which workload VPCs are (not) associated with the shared endpoint PHZs?
+python tools/phz/phz_match/phz_match.py --vpc-profile spoke --phz-profile hub \
+  --status missing,authorized,conflict --plan spoke.plan.sh
+
 # Generate the cross-account association script (hub owns PHZs, spoke owns VPC)
 python tools/phz/phz_assoc/phz_assoc.py associate \
   --phz-account 222222222222 --phz-profile hub \
@@ -115,6 +120,7 @@ Disassociation can be run by either account (`--disassociate-as vpc|phz`). Route
       "Effect": "Allow",
       "Action": [
         "ec2:DescribeVpcs",
+        "ec2:DescribeVpcEndpoints",
         "route53:ListHostedZones",
         "route53:GetHostedZone",
         "route53:ListTagsForResources",
