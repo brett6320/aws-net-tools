@@ -63,7 +63,10 @@ def wv(vid, region="us-east-1", zones=()):
 
 
 def by_pair(rows):
-    return {(r["vpc_id"], r["zone_id"]): r for r in rows}
+    return {(r["vpc_id"], r["zone_name"]): r for r in rows}
+
+
+SSM, STS, KMS, LOGS = (f"{s}.us-east-1.amazonaws.com" for s in ("ssm", "sts", "kms", "logs"))
 
 
 def test_match_statuses():
@@ -79,12 +82,60 @@ def test_match_statuses():
         {"zone_id": "ZSSM", "zone_name": "ssm.us-east-1.amazonaws.com", "zone_owner": HUB_ACCT},
     ]
     rows = by_pair(pm.match([wv("vpc-a", zones=own)], zones))
-    assert rows[("vpc-a", "ZSSM")]["status"] == "associated"
-    assert rows[("vpc-a", "ZSTS")]["status"] == "authorized"
-    assert rows[("vpc-a", "ZKMS")]["status"] == "conflict"
-    assert "own endpoint with private DNS" in rows[("vpc-a", "ZKMS")]["note"]
-    assert rows[("vpc-a", "ZLOGS")]["status"] == "conflict"
-    assert "333333333333" in rows[("vpc-a", "ZLOGS")]["note"]
+    assert (rows[("vpc-a", SSM)]["status"], rows[("vpc-a", SSM)]["zone_id"]) == ("associated", "ZSSM")
+    assert rows[("vpc-a", SSM)]["endpoints"] == ["vpce-zssm → ?"]
+    assert (rows[("vpc-a", STS)]["status"], rows[("vpc-a", STS)]["zone_id"]) == ("authorized", "ZSTS")
+    assert rows[("vpc-a", KMS)]["status"] == "conflict"
+    assert "own endpoint with private DNS" in rows[("vpc-a", KMS)]["note"]
+    assert rows[("vpc-a", LOGS)]["status"] == "conflict"
+    assert "333333333333" in rows[("vpc-a", LOGS)]["note"]
+
+
+def test_match_same_name_group_prod_nonprod():
+    """Same-name zones in the PHZ account are alternatives (prod / non-prod), not conflicts."""
+    prod = ez("ZPROD", SSM, associated=[("us-east-1", "vpc-a")], hub=("vpc-hubp",))
+    nonprod = ez("ZNP", SSM, hub=("vpc-hubn",))
+    nonprod.hubs = {"vpce-znp": "vpc-hubn (shr-nonprod)"}
+    own = [{"zone_id": "ZPROD", "zone_name": SSM, "zone_owner": HUB_ACCT}]
+    rows = pm.match([wv("vpc-a", zones=own), wv("vpc-b")], [prod, nonprod])
+    assert len(rows) == 2
+    a, b = by_pair(rows)[("vpc-a", SSM)], by_pair(rows)[("vpc-b", SSM)]
+    assert (a["status"], a["zone_id"]) == ("associated", "ZPROD")
+    assert (b["status"], b["zone_id"]) == ("missing", "")  # two candidates: don't guess
+    assert "2 candidate zones" in b["note"] and "ZNP (hub vpc-hubn (shr-nonprod))" in b["note"]
+    steps = pm.build_plan(rows, [prod, nonprod], HUB_ACCT)
+    assert [s.skipped.split(":")[0] for s in steps] == ["no single zone"]
+
+
+def test_match_several_authorizations_not_guessed():
+    zones = [ez("ZPROD", SSM, authorized=[("us-east-1", "vpc-a")]), ez("ZNP", SSM, authorized=[("us-east-1", "vpc-a")])]
+    rows = pm.match([wv("vpc-a")], zones)
+    assert [(r["status"], r["zone_id"]) for r in rows] == [("authorized", "")]
+    assert "2 zones have authorized" in rows[0]["note"]
+    assert all(s.skipped for s in pm.build_plan(rows, zones, HUB_ACCT))
+
+
+def test_match_unselected_shared_zone_is_not_conflict():
+    """A same-name zone of the shared services account left out by --zone-tag counts as associated, not conflict."""
+    zones = [ez("ZNP", SSM)]
+    used = [{"zone_id": "ZPROD", "zone_name": SSM, "zone_owner": HUB_ACCT}]
+    rows = pm.match([wv("vpc-a", zones=used)], zones, phz_account=HUB_ACCT)
+    assert [(r["status"], r["zone_id"]) for r in rows] == [("associated", "ZPROD")]
+    assert "isn't in the selection" in rows[0]["note"]
+    other = [{"zone_id": "ZX", "zone_name": SSM, "zone_owner": "333333333333"}]
+    assert pm.match([wv("vpc-a", zones=other)], zones, phz_account=HUB_ACCT)[0]["status"] == "conflict"
+
+
+def test_match_association_in_other_region_counts():
+    z = ez("ZE", SSM, associated=[("us-west-2", "vpc-w")])
+    rows = pm.match([wv("vpc-w", "us-west-2")], [z])
+    assert [(r["zone_name"], r["status"], r["endpoint_region"]) for r in rows] == [(SSM, "associated", "us-east-1")]
+
+
+def test_match_missing_single_candidate_by_region():
+    e, w = ez("ZE", "corp.vpce.example"), ez("ZW", "corp.vpce.example", region="us-west-2")
+    rows = pm.match([wv("vpc-a")], [e, w])
+    assert [(r["status"], r["zone_id"]) for r in rows] == [("missing", "ZE")]
 
 
 def test_match_region_hub_and_no_coverage():
@@ -97,8 +148,9 @@ def test_match_region_hub_and_no_coverage():
         ("vpc-eu", "", "no-coverage"),
     }
     anyr = by_pair(pm.match([wv("vpc-eu", "eu-west-1")], zones, any_region=True))
-    assert set(anyr) == {("vpc-eu", "ZE"), ("vpc-eu", "ZW")}
-    assert "endpoint in us-east-1" in anyr[("vpc-eu", "ZE")]["note"]
+    assert {(k, r["zone_id"]) for k, r in anyr.items()} == {
+        (("vpc-eu", SSM), "ZE"), (("vpc-eu", "ssm.us-west-2.amazonaws.com"), "ZW")}
+    assert anyr[("vpc-eu", SSM)]["endpoint_region"] == "us-east-1"
 
 
 # --------------------------------------------------------------------------- plan
@@ -123,7 +175,7 @@ def test_build_plan_cross_account():
         ("delete-vpc-association-authorization", "ZSTS"),
     ]
     skipped = {(s.zone_id, s.skipped.split(":")[0]) for s in steps if s.skipped}
-    assert ("ZKMS", "conflict") in skipped
+    assert ("?", "conflict") in skipped
     assert ("ZSTS", "authorization already exists") in skipped
     assert all(s.zone_id != "ZOK" for s in steps)
 
@@ -155,6 +207,7 @@ def env(monkeypatch):
         hub = ec2.create_vpc(CidrBlock="10.0.0.0/16")["Vpc"]["VpcId"]
         spoke = ec2.create_vpc(CidrBlock="10.1.0.0/16")["Vpc"]["VpcId"]
         ec2.create_tags(Resources=[spoke], Tags=[{"Key": "Name", "Value": "spoke"}])
+        ec2.create_tags(Resources=[hub], Tags=[{"Key": "Name", "Value": "hub-vpc"}])
         vpce = ec2.create_vpc_endpoint(VpcId=hub, ServiceName="com.amazonaws.us-east-1.ssm", VpcEndpointType="Interface")[
             "VpcEndpoint"
         ]["VpcEndpointId"]
@@ -176,7 +229,7 @@ def env(monkeypatch):
                                 "DNSName": f"{vpce}-abcdefgh.ssm.us-east-1.vpce.amazonaws.com"},
             }}]},
         )
-        yield {"hub": hub, "spoke": spoke, "ssm": ssm, "plain": plain, "r53": r53}
+        yield {"vpce": vpce, "hub": hub, "spoke": spoke, "ssm": ssm, "plain": plain, "r53": r53}
 
 
 def test_moto_end_to_end(env, capsys, tmp_path):
@@ -186,6 +239,8 @@ def test_moto_end_to_end(env, capsys, tmp_path):
     got = {r["vpc_id"]: (r["zone_id"], r["status"], r["vpc_name"]) for r in rows}
     assert got[env["spoke"]] == (env["ssm"], "missing", "spoke")
     assert env["hub"] not in got  # hosts the endpoint
+    spoke_row = next(r for r in rows if r["vpc_id"] == env["spoke"])
+    assert spoke_row["endpoints"] == [f"{env['vpce']} → {env['hub']} (hub-vpc)"]
     assert len(rows) == 2  # spoke + moto's default VPC; corp.internal has no endpoint records
     text = plan.read_text()
     assert f"associate-vpc-with-hosted-zone --hosted-zone-id {env['ssm']}" in text
@@ -200,15 +255,6 @@ def test_moto_end_to_end(env, capsys, tmp_path):
 
 def test_moto_no_endpoint_zones(env, capsys):
     assert pm.main(["-q", "--zone-name", "corp.internal"]) == 2
-
-
-def test_match_same_name_zones_only_one_planned():
-    zones = [ez("ZB", "corp.vpce.example", region="us-west-2"), ez("ZA", "corp.vpce.example")]
-    rows = by_pair(pm.match([wv("vpc-a")], zones, any_region=True))
-    assert rows[("vpc-a", "ZA")]["status"] == "missing"  # same Region wins
-    assert rows[("vpc-a", "ZB")]["status"] == "conflict"
-    steps = pm.build_plan(list(rows.values()), zones, HUB_ACCT)
-    assert {s.zone_id for s in steps if not s.skipped} == {"ZA"}
 
 
 def test_bad_region_rejected(capsys):
