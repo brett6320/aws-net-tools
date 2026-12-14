@@ -1,10 +1,10 @@
 {
-  "tests": 113,
-  "passed": 113,
+  "tests": 134,
+  "passed": 134,
   "failed": 0,
   "skipped": 0,
   "xfailed": 0,
-  "seconds": 24.23,
-  "coverage": 92.6,
+  "seconds": 27.23,
+  "coverage": 91.9,
   "python": "3.13"
 }
