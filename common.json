@@ -4,7 +4,7 @@
   "failed": 0,
   "skipped": 1,
   "xfailed": 0,
-  "seconds": 0.13,
+  "seconds": 0.17,
   "coverage": 88.3,
   "python": "3.13"
 }
