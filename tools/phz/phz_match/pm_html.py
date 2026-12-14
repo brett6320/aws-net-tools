@@ -3,7 +3,7 @@
 Layout:
   header and summary cards (one per status, plus VPC / endpoint PHZ counts)
   Coverage: one matrix per Region, workload VPCs x endpoint services, each cell the pair's status
-  Pairs: every VPC x endpoint PHZ row, filterable by status and text, sortable
+  VPC → endpoint map: one row per VPC x endpoint PHZ name (zone, VPCE, hub VPC, status), filterable and sortable
   Endpoint PHZs: the shared services zones with their endpoints, hub VPCs and association counts
   Association script: the --plan script for the missing / authorized pairs, with copy and download.
             It is never run from the page.
@@ -96,9 +96,12 @@ def _e(v: Any) -> str:
     return html.escape("" if v is None else str(v), quote=True)
 
 
+ZONE_REGION_RE = re.compile(r"\.([a-z]{2}(?:-gov|-iso[a-z]*)?-[a-z]+-\d+)\.amazonaws\.com(?:\.cn)?$")
+
+
 def service_label(zone: str) -> str:
     """Short column label: the zone name without its '.<region>.amazonaws.com' suffix."""
-    return re.sub(r"\.[a-z]{2}(?:-gov|-iso[a-z]*)?-[a-z]+-\d+\.amazonaws\.com(?:\.cn)?$", "", zone) or zone
+    return ZONE_REGION_RE.sub("", zone) or zone
 
 
 def _pill(status: str) -> str:
@@ -117,26 +120,24 @@ def _cards(d: dict, statuses: Sequence[str]) -> str:
 def _matrices(rows: Sequence[dict], zones: Sequence[dict]) -> str:
     if not rows:
         return '<p class="muted">No workload VPCs selected.</p>'
-    zone_regions = {z["zone_id"]: z["regions"] for z in zones}
-
     def column(r: dict) -> str:
-        """Service label; an endpoint in another Region (--any-region) gets its own column."""
-        regions = zone_regions.get(r["zone_id"], [])
+        """Service label; a service named for another Region (--any-region) gets its own column."""
+        m = ZONE_REGION_RE.search(r["zone_name"])
         lbl = service_label(r["zone_name"])
-        return lbl if not regions or r["vpc_region"] in regions else f"{lbl} ({', '.join(regions)})"
+        return lbl if not m or m.group(1) == r["vpc_region"] else f"{lbl} ({m.group(1)})"
 
     by_region: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         by_region[r["vpc_region"]].append(r)
     out = []
-    covered = {r["vpc_region"] for r in rows if r["zone_id"]}
+    covered = {r["vpc_region"] for r in rows if r["zone_name"]}
     for region in sorted(by_region, key=lambda g: (g not in covered, g)):
         rr = by_region[region]
-        labels = sorted({column(r) for r in rr if r["zone_id"]})
+        labels = sorted({column(r) for r in rr if r["zone_name"]})
         vpcs = sorted({(r["vpc_name"], r["vpc_id"]) for r in rr}, key=lambda v: (v[0] == "", v[0].lower(), v[1]))
         cells: dict[tuple[str, str], list[dict]] = defaultdict(list)
         for r in rr:
-            if r["zone_id"]:
+            if r["zone_name"]:
                 cells[(r["vpc_id"], column(r))].append(r)
         out.append(f"<h4>{_e(region)}</h4>")
         if not labels:
@@ -152,7 +153,8 @@ def _matrices(rows: Sequence[dict], zones: Sequence[dict]) -> str:
                     tds.append('<td class="muted">·</td>')
                     continue
                 worst = min(cs, key=lambda r: ["conflict", "missing", "authorized", "associated"].index(r["status"]))
-                tip = "; ".join(f"{r['zone_id']} {r['zone_name']}: {r['status']}" + (f" ({r['note']})" if r["note"] else "") for r in cs)
+                tip = "; ".join(f"{r['zone_name']} {r['zone_id']}: {r['status']}" + "".join(f"\n{e}" for e in r["endpoints"])
+                                + (f"\n{r['note']}" if r["note"] else "") for r in cs)
                 tds.append(f'<td class="{STATUS_PILL[worst["status"]]}" title="{_e(tip)}" data-goto="{_e(vid)}">{STATUS_TEXT[worst["status"]]}</td>')
             label = f"{_e(name)} <code>{_e(vid)}</code>" if name else f"<code>{_e(vid)}</code>"
             body.append(f'<tr><td class="v">{label}</td>{"".join(tds)}</tr>')
@@ -165,15 +167,15 @@ def _pairs(rows: Sequence[dict], statuses: Sequence[str]) -> str:
     opts = "".join(f'<option value="{_e(s)}">{_e(s)}</option>' for s in statuses)
     trs = "".join(
         f'<tr data-status="{_e(r["status"])}"><td class="m">{_e(r["vpc_region"])}</td><td class="m">{_e(r["vpc_id"])}</td>'
-        f'<td class="n">{_e(r["vpc_name"])}</td><td class="m">{_e(r["zone_id"])}</td><td class="m">{_e(r["zone_name"])}</td>'
-        f'<td>{_pill(r["status"])}</td><td>{_e(r["note"])}</td></tr>'
+        f'<td class="n">{_e(r["vpc_name"])}</td><td class="m">{_e(r["zone_name"])}</td><td class="m">{_e(r["zone_id"])}</td>'
+        f'<td>{_pill(r["status"])}</td><td class="m">{"<br>".join(_e(e) for e in r["endpoints"])}</td><td>{_e(r["note"])}</td></tr>'
         for r in rows
     )
     return (f'<div class="controls"><label>Status<select id="f-status"><option value="">all</option>{opts}</select></label>'
             f'<label>Search<input type="search" id="f-text" placeholder="VPC, zone, note…"></label>'
             f'<span class="muted" id="pairs-n"></span></div>'
-            f'<div class="tw"><table class="grid" id="pairs"><thead><tr><th>Region</th><th>VPC</th><th>Name</th><th>Zone ID</th>'
-            f'<th>Zone</th><th>Status</th><th>Note</th></tr></thead><tbody>{trs}</tbody></table></div>')
+            f'<div class="tw"><table class="grid" id="pairs"><thead><tr><th>Region</th><th>VPC</th><th>Name</th><th>Zone</th>'
+            f'<th>Zone ID</th><th>Status</th><th>Endpoint → hub VPC</th><th>Note</th></tr></thead><tbody>{trs}</tbody></table></div>')
 
 
 def _zones(zones: Sequence[dict]) -> str:
@@ -208,10 +210,11 @@ Regions {_e(", ".join(d["regions"]))} · generated {_e(d["generated_at"])}</div>
 <button class="themebtn" type="button" title="Toggle light/dark">◐ Theme</button></div>
 {_cards(d, statuses)}
 <div class="card"><h3>Coverage</h3>
-<p class="muted">One row per workload VPC, one column per endpoint service. Hover a cell for the zone and note; click it to list that VPC's pairs below.</p>
+<p class="muted">One row per workload VPC, one column per endpoint service (zones in the shared services account with the same name count as one service).
+Hover a cell for the zone, its endpoint and hub VPC; click it to list that VPC's rows below.</p>
 <div class="legend">{legend}</div>
 {_matrices(d["rows"], d["zones"])}</div>
-<div class="card"><h3>Pairs</h3>{_pairs(d["rows"], statuses)}</div>
+<div class="card"><h3>VPC → endpoint map</h3>{_pairs(d["rows"], statuses)}</div>
 <div class="card"><h3>Endpoint PHZs</h3>{_zones(d["zones"])}</div>
 <div class="card"><h3>Association script</h3>{plan}</div>
 <footer>Read-only report generated by phz_match. A VPC can't be associated with two PHZs of the same name, so a <b>conflict</b>

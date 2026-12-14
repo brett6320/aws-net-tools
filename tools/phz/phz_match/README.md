@@ -9,15 +9,17 @@ You give it a profile for each side. It reads:
 - **PHZ account** (`--phz-profile`): every private zone with at least one record pointing at a VPC endpoint (`*.vpce.amazonaws.com`). The other zones are ignored. It also reads each zone's VPC associations and pending cross-account authorizations, and looks up the endpoints to find the hub VPC.
 - **VPC account** (`--vpc-profile`): every VPC the account **owns** in the selected Regions (VPCs shared to it through RAM are skipped, because only the owner can associate them), and the zones each VPC is already associated with, from any owner (`ListHostedZonesByVPC`).
 
-It then pairs each workload VPC with each endpoint PHZ in the **same Region** (`--any-region` pairs every Region) and reports a status:
+It then builds the map: one row per workload VPC and endpoint **service**, meaning a zone name such as `ssm.us-east-1.amazonaws.com`. Zones in the shared services account that share a name (one for prod, one for non-prod, one per Region hub, …) are alternatives for the same service, and a VPC can use only one of them. A service is listed for a VPC when the VPC is associated with or authorized for one of its zones (in any Region), or when one of its zones has an endpoint in the VPC's Region (`--any-region`: every Region).
+
+Each row shows the zone the VPC uses (or would use), that zone's VPC endpoints, and the hub VPC each endpoint lives in (`vpce-… → vpc-… (Name)`), plus a status:
 
 | Status | Meaning |
 |---|---|
-| `associated` | The VPC is associated with the PHZ; it resolves the service through the shared endpoint |
-| `authorized` | The PHZ owner has authorized the VPC; the VPC owner still has to associate it |
-| `missing` | Not associated and not authorized |
-| `conflict` | The VPC is already associated with a **different zone of the same name**, so Route 53 will refuse the association (`ConflictingDomainExists`). Also used when two endpoint PHZs with the same name match one VPC (possible with `--any-region`): the zone in the VPC's own Region is listed first and the other is the conflict. Usually the VPC has its own interface endpoint with private DNS enabled (zone owned by `vpce.amazonaws.com`); the note names the zone and its owner |
-| `no-coverage` | The VPC's Region has no endpoint PHZ (one row per VPC) |
+| `associated` | The VPC is associated with one of the service's zones and resolves the service through that zone's endpoint. Also used when the zone is a shared services zone left out by `--zone` / `--zone-tag` (the note says so) |
+| `authorized` | One of the service's zones has authorized the VPC; the VPC owner still has to associate it. If several have, none is proposed and the note lists them |
+| `missing` | The VPC uses none of the service's zones. When exactly one zone fits (its endpoint is in the VPC's Region, or it's the only zone of that name), that zone is proposed. Otherwise the note lists the candidate zones and their hub VPCs, and the choice (prod or non-prod, say) is left to you |
+| `conflict` | The VPC is already associated with a zone of that name from **outside** the shared services account, so Route 53 will refuse the association (`ConflictingDomainExists`). Usually the VPC has its own interface endpoint with private DNS enabled (zone owned by `vpce.amazonaws.com`); the note names the zone and its owner |
+| `no-coverage` | No endpoint service applies to the VPC (one row per VPC) |
 
 VPCs that host the shared endpoints are left out, which matters when both sides are the same account.
 
@@ -37,11 +39,11 @@ Accounts and credentials work as in the rest of the suite (see the [suite README
 | `--zone ID\|ARN`, `--zone-name GLOB`, `--zone-tag K=V`, `--exclude-zone-tag K=V` | Limit the PHZs considered. Default: every private zone in the PHZ account. With hundreds of zones, `--zone-name '*.amazonaws.com'` cuts the number of Route 53 calls |
 | `--vpc-region REGION` | Regions to read VPCs from (repeatable / comma-separated; default `--region`) |
 | `--vpc ID`, `--vpc-tag K=V`, `--exclude-vpc-tag K=V` | Limit the workload VPCs |
-| `--any-region` | Pair VPCs with endpoint PHZs in every Region. Cross-Region association works when routing to the hub exists; the note shows the endpoint's Region |
-| `--status S[,S]` | Only show these statuses, e.g. `--status missing,conflict`. Ignored by `-o html`, which holds every pair and filters in the page |
+| `--any-region` | List every endpoint service for every VPC, not only those with an endpoint in the VPC's Region. Cross-Region association works when routing to the hub exists; JSON/CSV show the endpoint's Region (`endpoint_region`) |
+| `--status S[,S]` | Only show these statuses, e.g. `--status missing,conflict`. Ignored by `-o html`, which holds every row and filters in the page |
 | `-o table\|json\|csv\|html`, `--json` | Output format. Table rows that aren't `associated` are highlighted on a terminal (`NO_COLOR` turns this off). JSON/CSV add the VPC account and endpoint IDs. `html` writes a report file, see [HTML report](#html-report) |
 | `--out FILE` / `--reports-dir DIR` | html: where the report goes (see below; `--reports-dir` env `VPCE_REPORTS_DIR`) |
-| `--plan FILE` | Write an AWS CLI script (same format as [`phz_assoc`](../phz_assoc/README.md)) that associates every `missing` and `authorized` pair, including the cross-account authorization steps. `conflict` pairs are listed as `# SKIP` comments with the reason |
+| `--plan FILE` | Write an AWS CLI script (same format as [`phz_assoc`](../phz_assoc/README.md)) that associates every `authorized` row and every `missing` row with a single proposed zone, including the cross-account authorization steps. `conflict` rows and `missing` rows with several candidate zones are listed as `# SKIP` comments with the reason; narrow the zones with `--zone` / `--zone-tag` (for example `--zone-tag Environment=nonprod`) to get commands for them |
 | `--keep-authorization` | `--plan`: don't delete the cross-account authorizations after associating |
 | `--cli-vpc-profile` / `--cli-phz-profile` | `--plan`: profile names written into the commands. Default: `--vpc-profile` / `--phz-profile`, or `--profile` when no role is assumed. Derived profiles are never written into the script |
 
@@ -51,16 +53,17 @@ The tool never changes anything. `--plan` only writes the commands for you to re
 
 ```bash
 python phz_match.py --vpc-profile workload --phz-profile shared-services \
-  --vpc-region us-east-1,us-west-2 --status missing,authorized,conflict \
-  --plan workload.plan.sh
+  --vpc-region us-east-1 --plan workload.plan.sh
 ```
 
 ```
-VPC_REGION  VPC_ID                 VPC_NAME  ZONE_ID          ZONE_NAME                    STATUS      NOTE
-----------  ---------------------  --------  ---------------  ---------------------------  ----------  -------------------------------------------------------------------------
-us-east-1   vpc-0123456789abcdef0  app-prod  Z0123456789ABC   kms.us-east-1.amazonaws.com  conflict    VPC has its own endpoint with private DNS for kms.us-east-1.amazonaws.com (zone Z0FEDCBA987654)
-us-east-1   vpc-0123456789abcdef0  app-prod  Z0AAAAAAAAAAAAA  ssm.us-east-1.amazonaws.com  missing
-us-west-2   vpc-0fedcba9876543210  app-dr    Z0BBBBBBBBBBBBB  sts.us-west-2.amazonaws.com  authorized  authorization exists; VPC owner must associate
+VPC_REGION  VPC_ID                 VPC_NAME  ZONE_NAME                    ZONE_ID         STATUS      ENDPOINTS                                                       NOTE
+----------  ---------------------  --------  ---------------------------  --------------  ----------  --------------------------------------------------------------  --------------------------------------------------------------------------------------------------------------------------------------------------------
+us-east-1   vpc-0123456789abcdef0  app-prod  kms.us-east-1.amazonaws.com                  conflict                                                                    VPC has its own endpoint with private DNS for kms.us-east-1.amazonaws.com (zone Z0LOCALKMS0005)
+us-east-1   vpc-0123456789abcdef0  app-prod  ssm.us-east-1.amazonaws.com  Z0PRODSSM00001  associated  vpce-0aaa1111bbbb2222c → vpc-0a1b2c3d4e5f60718 (shr-prod-endp)
+us-east-1   vpc-0123456789abcdef0  app-prod  sts.us-east-1.amazonaws.com  Z0PRODSTS00004  missing     vpce-0ccc7777dddd8888e → vpc-0a1b2c3d4e5f60718 (shr-prod-endp)
+us-east-1   vpc-0fedcba9876543210  app-dev   ssm.us-east-1.amazonaws.com                  missing                                                                     2 candidate zones, choose one: Z0NPSSM0000002 (hub vpc-0f1e2d3c4b5a69788 (shr-nonprod-endp)); Z0PRODSSM00001 (hub vpc-0a1b2c3d4e5f60718 (shr-prod-endp))
+us-east-1   vpc-0fedcba9876543210  app-dev   sts.us-east-1.amazonaws.com  Z0PRODSTS00004  authorized  vpce-0ccc7777dddd8888e → vpc-0a1b2c3d4e5f60718 (shr-prod-endp)  authorization exists; VPC owner must associate
 ```
 
 ## HTML report
@@ -68,8 +71,8 @@ us-west-2   vpc-0fedcba9876543210  app-dr    Z0BBBBBBBBBBBBB  sts.us-west-2.amaz
 `-o html` writes a self-contained report (no external resources, dark/light toggle, same look as the `phz_review` report) and prints its path:
 
 - **summary cards**: workload VPCs, endpoint PHZs and a count per status
-- **coverage**: one matrix per Region, a row per workload VPC and a column per endpoint service (`ssm`, `sts`, `ecr.api`, …), each cell colored by status. Hover a cell for the zone and note; click it to list that VPC's pairs
-- **pairs**: every VPC × PHZ row, sortable, with a status filter and search
+- **coverage**: one matrix per Region, a row per workload VPC and a column per endpoint service (`ssm`, `sts`, `ecr.api`, …), each cell colored by status. Hover a cell for the zone, endpoint and hub VPC; click it to list that VPC's rows
+- **VPC → endpoint map**: every row with its zone, endpoint and hub VPC, sortable, with a status filter and search
 - **endpoint PHZs**: each zone with its Region, endpoints, hub VPC and association / authorization counts
 - **association script**: the same script `--plan` writes, with Copy and Download buttons. Nothing runs from the page
 
