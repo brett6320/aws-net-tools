@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -407,9 +408,11 @@ def accounts_label(vpc_accounts: Sequence[str]) -> str:
     return label
 
 
-def report_path(vpc_account: str, phz_account: str, reports_dir: str) -> Path:
-    """The current report, overwritten on every run: DIR/<vpc account(s)>/phz-match_<phz account>.html."""
-    return Path(reports_dir) / vpc_account / f"phz-match_{phz_account}.html"
+def report_path(vpc_account: str, phz_account: str, reports_dir: str, coverage_only: bool = False) -> Path:
+    """The current report, overwritten on every run: DIR/<vpc account(s)>/phz-match_<phz account>.html
+    (phz-match-coverage_… for --coverage-only, so it never replaces the full report)."""
+    stem = "phz-match-coverage" if coverage_only else "phz-match"
+    return Path(reports_dir) / vpc_account / f"{stem}_{phz_account}.html"
 
 
 def history_path(current: Path, reports_dir: str | None, now: dt.datetime) -> Path:
@@ -431,7 +434,7 @@ def write_html(args: argparse.Namespace, rows: list[dict[str, Any]], zones: Sequ
     """Write the report to its current path (overwritten each run) and a timestamped copy. Returns the current path."""
     now = dt.datetime.now().astimezone()
     label = accounts_label(vpc_accounts)
-    path = Path(args.out) if args.out else report_path(label, phz_account, args.reports_dir)
+    path = Path(args.out) if args.out else report_path(label, phz_account, args.reports_dir, args.coverage_only)
     copy = history_path(path, None if args.out else args.reports_dir, now)
     page = render_html({
         "vpc_account": ", ".join(sorted(vpc_accounts)),
@@ -459,6 +462,15 @@ CELL_COLOR = {"associated": "\033[32m", "authorized": "\033[33m", "missing": "\0
 RESET = "\033[0m"
 
 
+def display_width(text: str) -> int:
+    """Terminal columns: wide / full-width characters (CJK, most emoji) take two."""
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in text)
+
+
+def pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - display_width(text))
+
+
 def render_coverage(rows: Sequence[dict[str, Any]], multi_account: bool = False, stream=None) -> None:
     """Coverage grids on the terminal: one per Region, a row per VPC and a column per endpoint service, each cell the
     pair's (worst) status. Colored on a terminal unless NO_COLOR is set."""
@@ -474,16 +486,16 @@ def render_coverage(rows: Sequence[dict[str, Any]], multi_account: bool = False,
             out += [f"  No endpoint PHZ for {g['region']}: {len(g['vpcs'])} VPC(s) without coverage.", ""]
             continue
         names = [" ".join(x for x in (name, vid, f"({acct})" if multi_account else "") if x) for name, vid, acct in g["vpcs"]]
-        vw = max(len("VPC"), *map(len, names))
-        widths = [max(4, len(lbl)) for lbl in g["labels"]]
-        out.append("  ".join(["VPC".ljust(vw), *(lbl.ljust(w) for lbl, w in zip(g["labels"], widths))]).rstrip())
+        vw = max(len("VPC"), *map(display_width, names))
+        widths = [max(4, display_width(lbl)) for lbl in g["labels"]]
+        out.append("  ".join(["VPC".ljust(vw), *(pad(lbl, w) for lbl, w in zip(g["labels"], widths))]).rstrip())
         out.append("  ".join(["-" * vw, *("-" * w for w in widths)]))
         for label, (_, vid, _) in zip(names, g["vpcs"]):
-            cols = [label.ljust(vw)]
+            cols = [pad(label, vw)]
             for lbl, w in zip(g["labels"], widths):
                 cell = g["cells"].get((vid, lbl))
                 st = worst_status(cell) if cell else ""
-                text = (STATUS_TEXT[st] if st else "·").ljust(w)
+                text = pad(STATUS_TEXT[st] if st else "·", w)
                 cols.append(f"{CELL_COLOR[st]}{text}{RESET}" if color and st else text)
             out.append("  ".join(cols).rstrip())
         out.append("")
@@ -509,8 +521,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "(env VPCE_VPC_PROFILE)")
     add_output_args(p, extra=("html", "coverage"))
     p.add_argument("--coverage-only", action="store_true",
-                   help="html: only the summary cards and coverage grids (no map, zone list or script). "
-                        "-o coverage prints the grids on the terminal")
+                   help="html: only the summary cards and coverage grids (no map, zone list or script), written to "
+                        "phz-match-coverage_<phz account>.html so the full report is kept")
     p.add_argument("--out", metavar="FILE", help="html: write the report here instead of the reports directory (plus a timestamped copy next to it)")
     p.add_argument("--reports-dir", default=os.getenv("VPCE_REPORTS_DIR", "reports"), metavar="DIR",
                    help="html: the current report is DIR/<vpc account>/phz-match_<phz account>.html (overwritten each run), "
@@ -580,8 +592,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     configure_logging(args.verbose, args.quiet)
     try:
-        if args.coverage_only and args.output != "html":
-            raise ValueError("--coverage-only applies to -o html; use -o coverage for the grids on the terminal")
+        if args.coverage_only and args.output not in ("html", "coverage"):
+            raise ValueError(f"--coverage-only applies to -o html (-o coverage always shows only the grids), not -o {args.output}")
         args.zone = [normalize_zone_id(z) for raw in args.zone for z in split_csv(raw)]
         base_regions = csv_list(args.region) or [os.getenv("AWS_REGION") or DEFAULT_REGION]
         regions = csv_list(args.vpc_region) or base_regions
