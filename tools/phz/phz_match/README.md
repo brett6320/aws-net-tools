@@ -23,6 +23,8 @@ Each row shows the zone the VPC uses (or would use), that zone's VPC endpoints, 
 
 VPCs that host the shared endpoints are left out, which matters when both sides are the same account.
 
+Several workload accounts and Regions can be mapped in one run: repeat `--vpc-profile` (one per workload account) and `--region` (or comma-separate them). Every VPC-account profile is read in every Region, against the same shared services account.
+
 ## Usage
 
 ```bash
@@ -35,17 +37,18 @@ Accounts and credentials work as in the rest of the suite (see the [suite README
 
 | Flag | Description |
 |---|---|
-| `--vpc-profile` / `--phz-profile` | Credentials for the workload (VPC) account and the shared services (PHZ) account |
+| `--vpc-profile` / `--phz-profile` | Credentials for the workload (VPC) account and the shared services (PHZ) account. `--vpc-profile` is repeatable / comma-separated: one per workload account (env `VPCE_VPC_PROFILE`). With several, `--account` / `--vpc-account` and `--cli-vpc-profile` are refused, each profile's own account is used, and a profile that resolves to an account already read is skipped with a warning |
+| `--region REGION` | Regions to read VPCs from (repeatable / comma-separated; default `AWS_REGION` or `us-east-1`) |
 | `--zone ID\|ARN`, `--zone-name GLOB`, `--zone-tag K=V`, `--exclude-zone-tag K=V` | Limit the PHZs considered. Default: every private zone in the PHZ account. With hundreds of zones, `--zone-name '*.amazonaws.com'` cuts the number of Route 53 calls |
-| `--vpc-region REGION` | Regions to read VPCs from (repeatable / comma-separated; default `--region`) |
-| `--vpc ID`, `--vpc-tag K=V`, `--exclude-vpc-tag K=V` | Limit the workload VPCs |
+| `--vpc-region REGION` | Regions to read VPCs from, overriding `--region` (repeatable / comma-separated) |
+| `--vpc ID`, `--vpc-tag K=V`, `--exclude-vpc-tag K=V` | Limit the workload VPCs. With `--vpc`, each ID is searched for only until its owner account is found: the remaining Regions and `--vpc-profile` accounts are skipped once every ID is found |
 | `--any-region` | List every endpoint service for every VPC, not only those with an endpoint in the VPC's Region. Cross-Region association works when routing to the hub exists; JSON/CSV show the endpoint's Region (`endpoint_region`) |
 | `--status S[,S]` | Only show these statuses, e.g. `--status missing,conflict`. Ignored by `-o html`, which holds every row and filters in the page |
-| `-o table\|json\|csv\|html`, `--json` | Output format. Table rows that aren't `associated` are highlighted on a terminal (`NO_COLOR` turns this off). JSON/CSV add the VPC account and endpoint IDs. `html` writes a report file, see [HTML report](#html-report) |
+| `-o table\|json\|csv\|html`, `--json` | Output format. The table adds a `VPC_ACCOUNT` column when several workload accounts are read. Table rows that aren't `associated` are highlighted on a terminal (`NO_COLOR` turns this off). JSON/CSV add the VPC account and endpoint IDs. `html` writes a report file, see [HTML report](#html-report) |
 | `--out FILE` / `--reports-dir DIR` | html: where the report goes (see below; `--reports-dir` env `VPCE_REPORTS_DIR`) |
 | `--plan FILE` | Write an AWS CLI script (same format as [`phz_assoc`](../phz_assoc/README.md)) that associates every `authorized` row and every `missing` row with a single proposed zone, including the cross-account authorization steps. `conflict` rows and `missing` rows with several candidate zones are listed as `# SKIP` comments with the reason; narrow the zones with `--zone` / `--zone-tag` (for example `--zone-tag Environment=nonprod`) to get commands for them |
 | `--keep-authorization` | `--plan`: don't delete the cross-account authorizations after associating |
-| `--cli-vpc-profile` / `--cli-phz-profile` | `--plan`: profile names written into the commands. Default: `--vpc-profile` / `--phz-profile`, or `--profile` when no role is assumed. Derived profiles are never written into the script |
+| `--cli-vpc-profile` / `--cli-phz-profile` | `--plan`: profile names written into the commands. Default: `--vpc-profile` / `--phz-profile`, or `--profile` when no role is assumed. With several `--vpc-profile`, each account's commands use its own `--vpc-profile` (`--cli-vpc-profile` is refused). Derived profiles are never written into the script |
 
 The tool never changes anything. `--plan` only writes the commands for you to review and run.
 
@@ -76,10 +79,14 @@ us-east-1   vpc-0fedcba9876543210  app-dev   sts.us-east-1.amazonaws.com  Z0PROD
 - **endpoint PHZs**: each zone with its Region, endpoints, hub VPC and association / authorization counts
 - **association script**: the same script `--plan` writes, with Copy and Download buttons. Nothing runs from the page
 
-The report is written to `reports/<vpc account>/phz-match_<phz account>.html` (overwritten each run), with a timestamped copy in `reports/<YYYY-MM-DD>/<vpc account>/`. `--out FILE` writes it to FILE instead, with the timestamped copy next to it. Files are owner-only (`0600`).
+The report is written to `reports/<vpc account>/phz-match_<phz account>.html` (overwritten each run), with a timestamped copy in `reports/<YYYY-MM-DD>/<vpc account>/`. With several workload accounts the directory is the sorted accounts joined by `+` (`111111111111+222222222222`), and the report adds the account to the coverage rows and the map. `--out FILE` writes it to FILE instead, with the timestamped copy next to it. Files are owner-only (`0600`).
 
 ```bash
 python phz_match.py --vpc-profile workload --phz-profile shared-services --vpc-region us-east-1,us-west-2 -o html
+
+# several workload accounts and Regions in one report
+python phz_match.py --phz-profile shared-services \
+  --vpc-profile app-prod --vpc-profile app-dev --region us-east-1 --region us-west-2 -o html
 ```
 
 To resolve a `conflict` caused by a local endpoint, turn off private DNS on that endpoint (or delete it) before associating the shared PHZ.

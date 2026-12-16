@@ -11,7 +11,8 @@ This tool lists the workload account's VPCs, cross-references them against the e
 PHZs in the shared services account, and maps each VPC to the zone it uses for each
 service, that zone's VPC endpoint, and the hub VPC hosting the endpoint. Zones in the
 shared services account that share a name (prod, non-prod, ...) count as one service.
-Each row is associated, authorized (waiting for the VPC owner to associate), missing,
+Several workload accounts (repeat ``--vpc-profile``) and Regions (repeat ``--region``) can be
+mapped in one run. Each row is associated, authorized (waiting for the VPC owner to associate), missing,
 or in conflict (the VPC already uses a same-name zone from outside the shared services
 account, such as its own endpoint's private DNS zone). ``--plan FILE`` writes the
 phz_assoc-style AWS CLI script for the missing rows that have exactly one candidate zone.
@@ -22,13 +23,14 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import logging
 import os
 import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "phz_assoc"))
@@ -37,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
 import secure_io  # noqa: E402
 
 from lib.aws_common import (  # noqa: E402
+    DEFAULT_REGION,
     AccountContext,
     AccountSessions,
     ClientError,
@@ -223,29 +226,36 @@ class WorkloadVpc:
     zones: list[dict[str, Any]] = field(default_factory=list)  # zones_by_vpc rows (any owner)
 
 
-def gather_vpcs(sessions: AccountSessions, account: str, regions: Sequence[str], args: argparse.Namespace) -> list[WorkloadVpc]:
-    wanted = set(args.vpc or [])
+def gather_vpcs(sessions: AccountSessions, account: str, regions: Sequence[str], args: argparse.Namespace,
+                remaining: set[str] | None = None) -> list[WorkloadVpc]:
+    """Owned VPCs of ``account`` in ``regions``. With --vpc, ``remaining`` holds the IDs not found yet (shared across
+    accounts): each ID found as an owned VPC is removed from it, and the search stops once it is empty, since a VPC ID
+    belongs to one account and one Region."""
+    wanted = remaining if remaining is not None else set(args.vpc or [])
+    by_id = bool(args.vpc)
     include = parse_tag_filters(args.vpc_tag)
     exclude = parse_tag_filters(args.exclude_vpc_tag)
     route53 = sessions.client("route53", account)
     out: list[WorkloadVpc] = []
     for region in regions:
+        if by_id and not wanted:
+            log.debug("Every --vpc found; not reading %s in %s", account, region)
+            break
         ec2 = sessions.client("ec2", account, region)
         shared = 0
         filters = [{"Name": "vpc-id", "Values": sorted(wanted)}] if wanted else []
         for page in ec2.get_paginator("describe_vpcs").paginate(Filters=filters):
             for v in page["Vpcs"]:
                 if v["OwnerId"] != account:
-                    shared += 1  # RAM-shared: only the owner can associate it with a PHZ
+                    shared += 1  # RAM-shared: only the owner can associate it with a PHZ (it stays wanted for the owner)
                     continue
+                wanted.discard(v["VpcId"])
                 tags = tags_to_dict(v.get("Tags"))
                 if not tags_match(tags, include, exclude):
                     continue
                 out.append(WorkloadVpc(v["VpcId"], region, account, tags.get("Name", "")))
         if shared:
             log.info("%s: skipped %d VPC(s) shared to %s by another account (the owner must associate them)", region, shared, account)
-    if unknown := wanted - {v.vpc_id for v in out}:
-        log.warning("--vpc not found as an owned VPC in %s: %s", ", ".join(regions), ", ".join(sorted(unknown)))
     for v in out:
         v.zones = zones_by_vpc(route53, v.vpc_id, v.region)
     log.info("VPC account %s: %d VPC(s) in %s", account, len(out), ", ".join(regions))
@@ -364,13 +374,21 @@ def build_plan(rows: Sequence[dict[str, Any]], zones: Sequence[EndpointZone], ph
         state = phz_assoc.ZoneState(z.zone_id, z.name, set(z.associated), set(z.authorized))
         ref = VpcRef(r["vpc_id"], r["vpc_region"], r["vpc_account"])
         steps.extend(phz_assoc.build_plan("associate", [state], [ref], phz_account, keep_authorization=keep_authorization))
-    steps.sort(key=lambda s: s.phase)
+    steps.sort(key=lambda s: (s.phase, s.account))
     return steps
 
 
-def plan_script(steps: list[phz_assoc.Step], phz_account: str, vpc_profile: str | None, phz_profile: str | None) -> str:
+def plan_script(steps: list[phz_assoc.Step], phz_account: str, vpc_profile: str | Mapping[str, str | None] | None,
+                phz_profile: str | None) -> str:
+    """``vpc_profile``: one profile for every VPC-owner command, or {vpc account: profile} for several workload accounts."""
+    multi = isinstance(vpc_profile, Mapping)
     for s in steps:
-        s.profile = phz_profile if s.side == "phz" else vpc_profile
+        if s.side == "phz":
+            s.profile = phz_profile
+        else:
+            s.profile = vpc_profile.get(s.account) if multi else vpc_profile
+        if multi and s.skipped and not s.skipped.startswith("account "):
+            s.skipped = f"account {s.account}: {s.skipped}"  # SKIP lines print under whichever step header precedes them
         s.cli = "" if s.skipped else phz_assoc.cli_for(s, s.profile)
     return phz_assoc.render_script(steps, "associate", phz_account).replace("generated by phz_assoc.py", "generated by phz_match.py")
 
@@ -378,8 +396,17 @@ def plan_script(steps: list[phz_assoc.Step], phz_account: str, vpc_profile: str 
 # --------------------------------------------------------------------------- HTML
 
 
+def accounts_label(vpc_accounts: Sequence[str]) -> str:
+    """Directory / file label for the workload accounts: the account, or 'acct1+acct2+…' (sorted) for several;
+    'N-accounts-<hash>' once that gets too long for a file name."""
+    label = "+".join(sorted(vpc_accounts))
+    if len(label) > 64:
+        label = f"{len(vpc_accounts)}-accounts-{hashlib.sha256(label.encode()).hexdigest()[:10]}"
+    return label
+
+
 def report_path(vpc_account: str, phz_account: str, reports_dir: str) -> Path:
-    """The current report, overwritten on every run: DIR/<vpc account>/phz-match_<phz account>.html."""
+    """The current report, overwritten on every run: DIR/<vpc account(s)>/phz-match_<phz account>.html."""
     return Path(reports_dir) / vpc_account / f"phz-match_{phz_account}.html"
 
 
@@ -398,13 +425,15 @@ def zone_record(z: EndpointZone) -> dict[str, Any]:
 
 
 def write_html(args: argparse.Namespace, rows: list[dict[str, Any]], zones: Sequence[EndpointZone], steps: list[phz_assoc.Step],
-               vpc_account: str, phz_account: str, regions: Sequence[str], script: str) -> Path:
+               vpc_accounts: Sequence[str], phz_account: str, regions: Sequence[str], script: str) -> Path:
     """Write the report to its current path (overwritten each run) and a timestamped copy. Returns the current path."""
     now = dt.datetime.now().astimezone()
-    path = Path(args.out) if args.out else report_path(vpc_account, phz_account, args.reports_dir)
+    label = accounts_label(vpc_accounts)
+    path = Path(args.out) if args.out else report_path(label, phz_account, args.reports_dir)
     copy = history_path(path, None if args.out else args.reports_dir, now)
     page = render_html({
-        "vpc_account": vpc_account,
+        "vpc_account": ", ".join(sorted(vpc_accounts)),
+        "multi_account": len(vpc_accounts) > 1,
         "phz_account": phz_account,
         "regions": list(regions) + (["(any Region)"] if args.any_region else []),
         "generated_at": now.astimezone(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -412,7 +441,7 @@ def write_html(args: argparse.Namespace, rows: list[dict[str, Any]], zones: Sequ
         "zones": [zone_record(z) for z in sorted(zones, key=lambda z: (z.name, z.zone_id))],
         "script": script,
         "active_steps": sum(1 for s in steps if not s.skipped),
-        "script_name": f"phz-match_{vpc_account}_{phz_account}.sh",
+        "script_name": f"phz-match_{label}_{phz_account}.sh",
     }, STATUSES)
     for p in (copy, path):
         secure_io.write_private_text(p, page)
@@ -425,10 +454,17 @@ def write_html(args: argparse.Namespace, rows: list[dict[str, Any]], zones: Sequ
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Map workload-account VPCs to shared VPC endpoint PHZs in the shared services account (read-only)."
+        description="Map workload-account VPCs to shared VPC endpoint PHZs in the shared services account (read-only).",
+        conflict_handler="resolve",  # --region / --vpc-profile below replace the suite's single-value flags
     )
     add_common_args(p)
     add_account_args(p)
+    p.add_argument("--region", action="append", metavar="REGION",
+                   help="Region(s) to read VPCs from (repeatable / comma-separated; default AWS_REGION or us-east-1)")
+    accounts = next(g for g in p._action_groups if g.title == "accounts")
+    accounts.add_argument("--vpc-profile", action="append", metavar="PROFILE",
+                   help="AWS profile for a workload (VPC) account; repeat (or comma-separate) to map several accounts in one run "
+                        "(env VPCE_VPC_PROFILE)")
     add_output_args(p, extra=("html",))
     p.add_argument("--out", metavar="FILE", help="html: write the report here instead of the reports directory (plus a timestamped copy next to it)")
     p.add_argument("--reports-dir", default=os.getenv("VPCE_REPORTS_DIR", "reports"), metavar="DIR",
@@ -440,7 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     z.add_argument("--zone-tag", action="append", metavar="KEY[=V1,V2]", help="Select PHZs by tag")
     z.add_argument("--exclude-zone-tag", action="append", metavar="KEY[=V1,V2]", help="Exclude PHZs by tag")
     v = p.add_argument_group("VPC selection (VPC account; default: every VPC it owns in --vpc-region)")
-    v.add_argument("--vpc-region", action="append", metavar="REGION", help="Region(s) to read VPCs from (repeatable / comma-separated; default --region)")
+    v.add_argument("--vpc-region", action="append", metavar="REGION", help="Region(s) to read VPCs from, instead of --region (repeatable / comma-separated)")
     v.add_argument("--vpc", action="append", metavar="ID", help="Only these VPC IDs (repeatable / comma-separated; read in --vpc-region)")
     v.add_argument("--vpc-tag", action="append", metavar="KEY[=V1,V2]", help="Select VPCs by tag")
     v.add_argument("--exclude-vpc-tag", action="append", metavar="KEY[=V1,V2]", help="Exclude VPCs by tag")
@@ -450,11 +486,12 @@ def build_parser() -> argparse.ArgumentParser:
                    "the HTML report holds every row and filters in the page")
     m.add_argument("--plan", metavar="FILE", help="Write an AWS CLI script that associates the missing/authorized pairs")
     m.add_argument("--keep-authorization", action="store_true", help="--plan: don't delete cross-account authorizations afterwards")
-    m.add_argument("--cli-vpc-profile", help="--plan: profile written into VPC-owner commands")
+    m.add_argument("--cli-vpc-profile", help="--plan: profile written into VPC-owner commands (one workload account only)")
     m.add_argument("--cli-phz-profile", help="--plan: profile written into PHZ-owner commands")
     return p
 
 
+COLUMNS_MULTI = ["vpc_account", "vpc_region", "vpc_id", "vpc_name", "zone_name", "zone_id", "status", "endpoints", "note"]
 COLUMNS = ["vpc_region", "vpc_id", "vpc_name", "zone_name", "zone_id", "status", "endpoints", "note"]
 WIDE = ["vpc_account", "vpc_region", "vpc_id", "vpc_name", "zone_name", "zone_id", "status", "endpoint_region", "endpoints", "note"]
 
@@ -469,25 +506,70 @@ def parse_statuses(values: Iterable[str] | None) -> set[str] | None:
     return out
 
 
+def csv_list(values: Iterable[str] | None) -> list[str]:
+    """Repeatable / comma-separated flag values, in order, without duplicates."""
+    return list(dict.fromkeys(v for raw in values or [] for v in split_csv(raw)))
+
+
+def vpc_sides(ctx: AccountContext, profiles: Sequence[str]) -> list[tuple[AccountSessions, str, str | None]]:
+    """(sessions, account, profile) per workload account. Several --vpc-profile: one each; profiles that resolve to
+    an account already read are skipped."""
+    if len(profiles) <= 1:
+        side = ctx.vpc_sessions()
+        return [(side, ctx.vpc_account or side.caller_account, ctx.vpc_profile)]
+    out: list[tuple[AccountSessions, str, str | None]] = []
+    seen: dict[str, str] = {}
+    for prof in profiles:
+        side = AccountSessions(prof, ctx.region, ctx.role_name, ctx.external_id, label=f"VPC-side ({prof})",
+                               fallback_profile=ctx.profile)
+        acct = side.caller_account
+        if acct in seen:
+            log.warning("--vpc-profile %s is account %s, already read with --vpc-profile %s; skipped", prof, acct, seen[acct])
+            continue
+        seen[acct] = prof
+        out.append((side, acct, prof))
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     configure_logging(args.verbose, args.quiet)
     try:
-        ctx = AccountContext.from_args(args)
         args.zone = [normalize_zone_id(z) for raw in args.zone for z in split_csv(raw)]
-        regions = list(dict.fromkeys(r for raw in (args.vpc_region or [args.region]) for r in split_csv(raw)))
-        if bad := [r for r in regions if not REGION_RE.match(r)]:
-            raise ValueError(f"--vpc-region: '{bad[0]}' is not a Region name")
+        base_regions = csv_list(args.region) or [os.getenv("AWS_REGION") or DEFAULT_REGION]
+        regions = csv_list(args.vpc_region) or base_regions
+        for flag, rs in (("--region", base_regions), ("--vpc-region", regions)):
+            if bad := [r for r in rs if not REGION_RE.match(r)]:
+                raise ValueError(f"{flag}: '{bad[0]}' is not a Region name")
+        args.region = base_regions[0]  # session default Region; VPCs are read in every one of `regions`
+        vpc_profiles = csv_list(args.vpc_profile or ([os.environ["VPCE_VPC_PROFILE"]] if os.getenv("VPCE_VPC_PROFILE") else []))
+        args.vpc_profile = vpc_profiles[0] if vpc_profiles else None
+        ctx = AccountContext.from_args(args)
+        if len(vpc_profiles) > 1:
+            if ctx.vpc_account:
+                raise ValueError("--account / --vpc-account (or env VPCE_ACCOUNT / VPCE_VPC_ACCOUNT, also read from .env) "
+                                 "name one VPC account; unset them with several --vpc-profile (each profile's own account "
+                                 "is used), and use --phz-account / VPCE_PHZ_ACCOUNT for the PHZ side")
+            if args.cli_vpc_profile:
+                raise ValueError("--cli-vpc-profile takes one profile; with several --vpc-profile each account's "
+                                 "--vpc-profile is written into its commands")
         args.vpc = [ref.vpc_id for ref in parse_vpc_refs(args.vpc or [], None, None)]
         statuses = parse_statuses(args.status)
         phz_side = ctx.phz_sessions()
-        vpc_side = ctx.vpc_sessions()
         phz_account = ctx.phz_account or phz_side.caller_account
-        vpc_account = ctx.vpc_account or vpc_side.caller_account
+        sides = vpc_sides(ctx, vpc_profiles)
         zones = gather_zones(phz_side, phz_account, args)
         if not zones:
             raise LookupError(f"No PHZ in account {phz_account} has records pointing at a VPC endpoint")
-        vpcs = gather_vpcs(vpc_side, vpc_account, regions, args)
+        remaining = set(args.vpc) if args.vpc else None
+        vpcs = []
+        for side, acct, _ in sides:
+            if remaining is not None and not remaining:
+                log.info("Every --vpc found; account %s not searched", acct)
+                continue
+            vpcs += gather_vpcs(side, acct, regions, args, remaining)
+        if unknown := remaining:
+            log.warning("--vpc not found as an owned VPC in %s: %s", ", ".join(regions), ", ".join(sorted(unknown)))
     except (ValueError, LookupError, PermissionError) as e:
         log.error("%s", e)
         return 2
@@ -498,9 +580,13 @@ def main(argv: list[str] | None = None) -> int:
         log.error("%s", e)
         return 1
 
+    vpc_accounts = [acct for _, acct, _ in sides]
+    multi = len(vpc_accounts) > 1
     rows = match(vpcs, zones, args.any_region, phz_account)
     if args.plan or args.output == "html":
         vpc_prof, phz_prof = phz_assoc.cli_profiles(args)
+        if multi:
+            vpc_prof = {acct: prof for _, acct, prof in sides}
         steps = build_plan(rows, zones, phz_account, args.keep_authorization)
         script = plan_script(steps, phz_account, vpc_prof, phz_prof)
         if args.plan:
@@ -508,12 +594,12 @@ def main(argv: list[str] | None = None) -> int:
             active = sum(1 for s in steps if not s.skipped)
             log.info("Wrote %s: %d step(s), %d skipped", args.plan, active, len(steps) - active)
     if args.output == "html":
-        print(write_html(args, rows, zones, steps, vpc_account, phz_account, regions, script))
+        print(write_html(args, rows, zones, steps, vpc_accounts, phz_account, regions, script))
     else:
         shown = [r for r in rows if statuses is None or r["status"] in statuses]
-        render(shown, WIDE if args.output != "table" else COLUMNS, args.output, highlight=lambda r: r["status"] != ASSOCIATED)
+        render(shown, WIDE if args.output != "table" else COLUMNS_MULTI if multi else COLUMNS, args.output, highlight=lambda r: r["status"] != ASSOCIATED)
     counts = {s: sum(r["status"] == s for r in rows) for s in STATUSES}
-    log.info("VPC %s -> PHZ %s: %s", vpc_account, phz_account, ", ".join(f"{n} {s}" for s, n in counts.items() if n) or "nothing to compare")
+    log.info("VPC %s -> PHZ %s: %s", ", ".join(vpc_accounts), phz_account, ", ".join(f"{n} {s}" for s, n in counts.items() if n) or "nothing to compare")
     return 0
 
 
