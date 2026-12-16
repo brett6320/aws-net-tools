@@ -16,6 +16,8 @@ mapped in one run. Each row is associated, authorized (waiting for the VPC owner
 or in conflict (the VPC already uses a same-name zone from outside the shared services
 account, such as its own endpoint's private DNS zone). ``--plan FILE`` writes the
 phz_assoc-style AWS CLI script for the missing rows that have exactly one candidate zone.
+``-o coverage`` prints only the coverage grids (VPC x service per Region); ``-o html --coverage-only``
+writes a report with just those.
 
 Read-only: it never changes AWS resources.
 """
@@ -61,7 +63,7 @@ from lib.aws_common import (  # noqa: E402
 from lib.route53_helpers import Zone, list_authorizations, load_vpcs, select_zones, zones_by_vpc  # noqa: E402
 
 import phz_assoc  # noqa: E402
-from pm_html import render_html  # noqa: E402
+from pm_html import STATUS_TEXT, coverage_grids, render_html, worst_status  # noqa: E402
 from botocore.exceptions import BotoCoreError  # noqa: E402
 
 log = logging.getLogger("phz_match")
@@ -442,11 +444,51 @@ def write_html(args: argparse.Namespace, rows: list[dict[str, Any]], zones: Sequ
         "script": script,
         "active_steps": sum(1 for s in steps if not s.skipped),
         "script_name": f"phz-match_{label}_{phz_account}.sh",
+        "coverage_only": args.coverage_only,
     }, STATUSES)
     for p in (copy, path):
         secure_io.write_private_text(p, page)
     log.info("Report history copy: %s", copy)
     return path
+
+
+# --------------------------------------------------------------------------- terminal coverage grid
+
+
+CELL_COLOR = {"associated": "\033[32m", "authorized": "\033[33m", "missing": "\033[31m", "conflict": "\033[31m"}
+RESET = "\033[0m"
+
+
+def render_coverage(rows: Sequence[dict[str, Any]], multi_account: bool = False, stream=None) -> None:
+    """Coverage grids on the terminal: one per Region, a row per VPC and a column per endpoint service, each cell the
+    pair's (worst) status. Colored on a terminal unless NO_COLOR is set."""
+    stream = stream or sys.stdout
+    color = not os.getenv("NO_COLOR") and getattr(stream, "isatty", lambda: False)()
+    if not rows:
+        stream.write("No workload VPCs selected.\n")
+        return
+    out: list[str] = []
+    for g in coverage_grids(rows, multi_account):
+        out.append(g["region"])
+        if not g["labels"]:
+            out += [f"  No endpoint PHZ for {g['region']}: {len(g['vpcs'])} VPC(s) without coverage.", ""]
+            continue
+        names = [" ".join(x for x in (name, vid, f"({acct})" if multi_account else "") if x) for name, vid, acct in g["vpcs"]]
+        vw = max(len("VPC"), *map(len, names))
+        widths = [max(4, len(lbl)) for lbl in g["labels"]]
+        out.append("  ".join(["VPC".ljust(vw), *(lbl.ljust(w) for lbl, w in zip(g["labels"], widths))]).rstrip())
+        out.append("  ".join(["-" * vw, *("-" * w for w in widths)]))
+        for label, (_, vid, _) in zip(names, g["vpcs"]):
+            cols = [label.ljust(vw)]
+            for lbl, w in zip(g["labels"], widths):
+                cell = g["cells"].get((vid, lbl))
+                st = worst_status(cell) if cell else ""
+                text = (STATUS_TEXT[st] if st else "·").ljust(w)
+                cols.append(f"{CELL_COLOR[st]}{text}{RESET}" if color and st else text)
+            out.append("  ".join(cols).rstrip())
+        out.append("")
+    out.append("  ".join(f"{STATUS_TEXT[s]} {s}" for s in ("associated", "authorized", "missing", "conflict")) + "  · not applicable")
+    stream.write("\n".join(out) + "\n")
 
 
 # --------------------------------------------------------------------------- CLI
@@ -465,7 +507,10 @@ def build_parser() -> argparse.ArgumentParser:
     accounts.add_argument("--vpc-profile", action="append", metavar="PROFILE",
                    help="AWS profile for a workload (VPC) account; repeat (or comma-separate) to map several accounts in one run "
                         "(env VPCE_VPC_PROFILE)")
-    add_output_args(p, extra=("html",))
+    add_output_args(p, extra=("html", "coverage"))
+    p.add_argument("--coverage-only", action="store_true",
+                   help="html: only the summary cards and coverage grids (no map, zone list or script). "
+                        "-o coverage prints the grids on the terminal")
     p.add_argument("--out", metavar="FILE", help="html: write the report here instead of the reports directory (plus a timestamped copy next to it)")
     p.add_argument("--reports-dir", default=os.getenv("VPCE_REPORTS_DIR", "reports"), metavar="DIR",
                    help="html: the current report is DIR/<vpc account>/phz-match_<phz account>.html (overwritten each run), "
@@ -535,6 +580,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     configure_logging(args.verbose, args.quiet)
     try:
+        if args.coverage_only and args.output != "html":
+            raise ValueError("--coverage-only applies to -o html; use -o coverage for the grids on the terminal")
         args.zone = [normalize_zone_id(z) for raw in args.zone for z in split_csv(raw)]
         base_regions = csv_list(args.region) or [os.getenv("AWS_REGION") or DEFAULT_REGION]
         regions = csv_list(args.vpc_region) or base_regions
@@ -593,7 +640,9 @@ def main(argv: list[str] | None = None) -> int:
             secure_io.write_private_text(args.plan, script)
             active = sum(1 for s in steps if not s.skipped)
             log.info("Wrote %s: %d step(s), %d skipped", args.plan, active, len(steps) - active)
-    if args.output == "html":
+    if args.output == "coverage":
+        render_coverage(rows, multi)
+    elif args.output == "html":
         print(write_html(args, rows, zones, steps, vpc_accounts, phz_account, regions, script))
     else:
         shown = [r for r in rows if statuses is None or r["status"] in statuses]

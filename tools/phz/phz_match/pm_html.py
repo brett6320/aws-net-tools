@@ -8,6 +8,8 @@ Layout:
   Association script: the --plan script for the missing / authorized pairs, with copy and download.
             It is never run from the page.
 
+``coverage_only`` keeps the header, the cards and the Coverage matrices.
+
 Inline CSS and JS only; styles and theme toggle shared with the phz_review report.
 """
 from __future__ import annotations
@@ -50,7 +52,7 @@ JS = r"""
     });
     document.getElementById("pairs-n").textContent = n + " of " + rows.length;
   }
-  sel.addEventListener("change", apply); q.addEventListener("input", apply); apply();
+  if (sel) { sel.addEventListener("change", apply); q.addEventListener("input", apply); apply(); }  // absent in coverage-only reports
   document.querySelectorAll("table.grid").forEach(function (t) {
     t.querySelectorAll("th").forEach(function (th, i) {
       th.addEventListener("click", function () {
@@ -64,7 +66,7 @@ JS = r"""
       });
     });
   });
-  document.querySelectorAll("td[data-goto]").forEach(function (td) {
+  if (sel) document.querySelectorAll("td[data-goto]").forEach(function (td) {
     td.style.cursor = "pointer";
     td.addEventListener("click", function () {
       sel.value = ""; q.value = td.dataset.goto; apply();
@@ -117,9 +119,12 @@ def _cards(d: dict, statuses: Sequence[str]) -> str:
     ) + "</div>"
 
 
-def _matrices(rows: Sequence[dict], zones: Sequence[dict], multi_account: bool = False) -> str:
-    if not rows:
-        return '<p class="muted">No workload VPCs selected.</p>'
+SEVERITY = ["conflict", "missing", "authorized", "associated"]
+
+
+def coverage_grids(rows: Sequence[dict], multi_account: bool = False) -> list[dict]:
+    """Pure: one grid per VPC Region (covered Regions first): ``region``, ``labels`` (service columns),
+    ``vpcs`` [(name, vpc_id, account)], ``cells`` {(vpc_id, label): [rows]}. Shared by the HTML and terminal views."""
     def column(r: dict) -> str:
         """Service label; a service named for another Region (--any-region) gets its own column."""
         m = ZONE_REGION_RE.search(r["zone_name"])
@@ -129,17 +134,34 @@ def _matrices(rows: Sequence[dict], zones: Sequence[dict], multi_account: bool =
     by_region: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         by_region[r["vpc_region"]].append(r)
-    out = []
     covered = {r["vpc_region"] for r in rows if r["zone_name"]}
+    grids = []
     for region in sorted(by_region, key=lambda g: (g not in covered, g)):
         rr = by_region[region]
-        labels = sorted({column(r) for r in rr if r["zone_name"]})
-        vpcs = sorted({(r["vpc_name"], r["vpc_id"], r["vpc_account"]) for r in rr},
-                      key=lambda v: (v[2] if multi_account else "", v[0] == "", v[0].lower(), v[1]))
         cells: dict[tuple[str, str], list[dict]] = defaultdict(list)
         for r in rr:
             if r["zone_name"]:
                 cells[(r["vpc_id"], column(r))].append(r)
+        grids.append({
+            "region": region,
+            "labels": sorted({lbl for _, lbl in cells}),
+            "vpcs": sorted({(r["vpc_name"], r["vpc_id"], r["vpc_account"]) for r in rr},
+                           key=lambda v: (v[2] if multi_account else "", v[0] == "", v[0].lower(), v[1])),
+            "cells": dict(cells),
+        })
+    return grids
+
+
+def worst_status(cell: Sequence[dict]) -> str:
+    return min(cell, key=lambda r: SEVERITY.index(r["status"]))["status"]
+
+
+def _matrices(rows: Sequence[dict], zones: Sequence[dict], multi_account: bool = False) -> str:
+    if not rows:
+        return '<p class="muted">No workload VPCs selected.</p>'
+    out = []
+    for g in coverage_grids(rows, multi_account):
+        region, labels, vpcs, cells = g["region"], g["labels"], g["vpcs"], g["cells"]
         out.append(f"<h4>{_e(region)}</h4>")
         if not labels:
             out.append(f'<p class="muted">No endpoint PHZ for {_e(region)}: {len(vpcs)} VPC(s) without coverage.</p>')
@@ -153,10 +175,10 @@ def _matrices(rows: Sequence[dict], zones: Sequence[dict], multi_account: bool =
                 if not cs:
                     tds.append('<td class="muted">·</td>')
                     continue
-                worst = min(cs, key=lambda r: ["conflict", "missing", "authorized", "associated"].index(r["status"]))
+                worst = worst_status(cs)
                 tip = "; ".join(f"{r['zone_name']} {r['zone_id']}: {r['status']}" + "".join(f"\n{e}" for e in r["endpoints"])
                                 + (f"\n{r['note']}" if r["note"] else "") for r in cs)
-                tds.append(f'<td class="{STATUS_PILL[worst["status"]]}" title="{_e(tip)}" data-goto="{_e(vid)}">{STATUS_TEXT[worst["status"]]}</td>')
+                tds.append(f'<td class="{STATUS_PILL[worst]}" title="{_e(tip)}" data-goto="{_e(vid)}">{STATUS_TEXT[worst]}</td>')
             label = f"{_e(name)} <code>{_e(vid)}</code>" if name else f"<code>{_e(vid)}</code>"
             if multi_account:
                 label += f' <span class="muted">{_e(acct)}</span>'
@@ -194,7 +216,8 @@ def _zones(zones: Sequence[dict]) -> str:
 
 
 def render_html(d: dict, statuses: Sequence[str], theme: str = "dark") -> str:
-    """``d``: vpc_account, phz_account, regions, generated_at, rows, zones, script, active_steps, script_name."""
+    """``d``: vpc_account, phz_account, regions, generated_at, rows, zones, script, active_steps, script_name,
+    optional multi_account and coverage_only (header, cards and Coverage only)."""
     if d["active_steps"]:
         plan = (f'<p class="muted">{d["active_steps"]} command(s) to associate the <b>missing</b> and <b>authorized</b> pairs, '
                 'grouped by the account that runs them. Conflicts are listed as <code># SKIP</code>. Nothing runs from this page.</p>'
@@ -202,6 +225,9 @@ def render_html(d: dict, statuses: Sequence[str], theme: str = "dark") -> str:
                 f'<button type="button" id="dl">Download .sh</button></div><pre class="script" id="script">{_e(d["script"])}</pre>')
     else:
         plan = '<p class="muted">Nothing to associate.</p>'
+    details = (f'<div class="card"><h3>VPC → endpoint map</h3>{_pairs(d["rows"], statuses, d.get("multi_account", False))}</div>'
+               f'<div class="card"><h3>Endpoint PHZs</h3>{_zones(d["zones"])}</div>'
+               f'<div class="card"><h3>Association script</h3>{plan}</div>')
     legend = "".join(f'<span><span class="pill {STATUS_PILL[s]}">{STATUS_TEXT[s] or "·"}</span> {_e(s)}</span>'
                      for s in ("associated", "authorized", "missing", "conflict"))
     return f"""<!doctype html>
@@ -215,12 +241,10 @@ Regions {_e(", ".join(d["regions"]))} · generated {_e(d["generated_at"])}</div>
 {_cards(d, statuses)}
 <div class="card"><h3>Coverage</h3>
 <p class="muted">One row per workload VPC, one column per endpoint service (zones in the shared services account with the same name count as one service).
-Hover a cell for the zone, its endpoint and hub VPC; click it to list that VPC's rows below.</p>
+Hover a cell for the zone, its endpoint and hub VPC{"" if d.get("coverage_only") else "; click it to list that VPC's rows below"}.</p>
 <div class="legend">{legend}</div>
 {_matrices(d["rows"], d["zones"], d.get("multi_account", False))}</div>
-<div class="card"><h3>VPC → endpoint map</h3>{_pairs(d["rows"], statuses, d.get("multi_account", False))}</div>
-<div class="card"><h3>Endpoint PHZs</h3>{_zones(d["zones"])}</div>
-<div class="card"><h3>Association script</h3>{plan}</div>
+{"" if d.get("coverage_only") else details}
 <footer>Read-only report generated by phz_match. A VPC can't be associated with two PHZs of the same name, so a <b>conflict</b>
 (usually the VPC's own endpoint with private DNS enabled) has to be removed before the shared PHZ can be associated.</footer>
 </main>

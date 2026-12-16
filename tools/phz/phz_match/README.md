@@ -45,6 +45,8 @@ Accounts and credentials work as in the rest of the suite (see the [suite README
 | `--any-region` | List every endpoint service for every VPC, not only those with an endpoint in the VPC's Region. Cross-Region association works when routing to the hub exists; JSON/CSV show the endpoint's Region (`endpoint_region`) |
 | `--status S[,S]` | Only show these statuses, e.g. `--status missing,conflict`. Ignored by `-o html`, which holds every row and filters in the page |
 | `-o table\|json\|csv\|html`, `--json` | Output format. The table adds a `VPC_ACCOUNT` column when several workload accounts are read. Table rows that aren't `associated` are highlighted on a terminal (`NO_COLOR` turns this off). JSON/CSV add the VPC account and endpoint IDs. `html` writes a report file, see [HTML report](#html-report) |
+| `-o coverage` | Print only the coverage grids on the terminal: one per Region, a row per workload VPC (with its account when several are read), a column per endpoint service, each cell `✓` associated, `auth` authorized, `—` missing, `!` conflict, `·` not applicable. Colored on a terminal (`NO_COLOR` turns this off). `--status` doesn't apply |
+| `--coverage-only` | html: write only the summary cards and coverage grids, without the VPC → endpoint map, zone list and script |
 | `--out FILE` / `--reports-dir DIR` | html: where the report goes (see below; `--reports-dir` env `VPCE_REPORTS_DIR`) |
 | `--plan FILE` | Write an AWS CLI script (same format as [`phz_assoc`](../phz_assoc/README.md)) that associates every `authorized` row and every `missing` row with a single proposed zone, including the cross-account authorization steps. `conflict` rows and `missing` rows with several candidate zones are listed as `# SKIP` comments with the reason; narrow the zones with `--zone` / `--zone-tag` (for example `--zone-tag Environment=nonprod`) to get commands for them |
 | `--keep-authorization` | `--plan`: don't delete the cross-account authorizations after associating |
@@ -78,6 +80,18 @@ us-east-1   vpc-0fedcba9876543210  app-dev   sts.us-east-1.amazonaws.com  Z0PROD
 - **VPC → endpoint map**: every row with its zone, endpoint and hub VPC, sortable, with a status filter and search
 - **endpoint PHZs**: each zone with its Region, endpoints, hub VPC and association / authorization counts
 - **association script**: the same script `--plan` writes, with Copy and Download buttons. Nothing runs from the page
+
+`--coverage-only` keeps just the summary cards and the coverage matrices. For the same grids on the terminal, use `-o coverage`:
+
+```
+us-east-1
+VPC                             ssm   sts
+------------------------------  ----  ----
+app-prod vpc-0123456789abcdef0  ✓     —
+app-dev vpc-0fedcba9876543210   —     auth
+
+✓ associated  auth authorized  — missing  ! conflict  · not applicable
+```
 
 The report is written to `reports/<vpc account>/phz-match_<phz account>.html` (overwritten each run), with a timestamped copy in `reports/<YYYY-MM-DD>/<vpc account>/`. With several workload accounts the directory is the sorted accounts joined by `+` (`111111111111+222222222222`), and the report adds the account to the coverage rows and the map. `--out FILE` writes it to FILE instead, with the timestamped copy next to it. Files are owner-only (`0600`).
 
