@@ -323,3 +323,125 @@ def test_html_matrix_any_region_columns_and_empty():
     assert '<th title="ssm"><span>ssm</span></th>' in html
     assert '<th title="ssm (us-west-2)">' in html
     assert _matrices([], []) == '<p class="muted">No workload VPCs selected.</p>'
+
+
+# --------------------------------------------------------------------------- several workload accounts / Regions
+
+
+OTHER_ACCT = "111111111111"
+
+
+@pytest.fixture
+def two_accounts(env, tmp_path):
+    """Profile wl-a is moto's default account; wl-b holds assumed-role credentials for OTHER_ACCT."""
+    creds = boto3.client("sts", region_name="us-east-1").assume_role(
+        RoleArn=f"arn:aws:iam::{OTHER_ACCT}:role/wl", RoleSessionName="test")["Credentials"]
+    (tmp_path / "aws_credentials").write_text(
+        "[wl-a]\naws_access_key_id = testing\naws_secret_access_key = testing\n"
+        f"[wl-b]\naws_access_key_id = {creds['AccessKeyId']}\naws_secret_access_key = {creds['SecretAccessKey']}\n"
+        f"aws_session_token = {creds['SessionToken']}\n"
+    )
+    b = boto3.Session(profile_name="wl-b", region_name="us-east-1")
+    assert b.client("sts").get_caller_identity()["Account"] == OTHER_ACCT
+    vpc_b = b.client("ec2").create_vpc(CidrBlock="10.9.0.0/16")["Vpc"]["VpcId"]
+    vpc_w = b.client("ec2", region_name="us-west-2").create_vpc(CidrBlock="10.8.0.0/16")["Vpc"]["VpcId"]
+    return {**env, "vpc_b": vpc_b, "vpc_w": vpc_w}
+
+
+def test_moto_several_vpc_profiles_and_regions(two_accounts, capsys, tmp_path):
+    e = two_accounts
+    plan = tmp_path / "plan.sh"
+    argv = ["--json", "-q", "--phz-profile", "wl-a", "--vpc-profile", "wl-a", "--vpc-profile", "wl-b",
+            "--region", "us-east-1", "--region", "us-west-2", "--plan", str(plan)]
+    assert pm.main(argv) == 0
+    rows = json.loads(capsys.readouterr().out)
+    got = {r["vpc_id"]: (r["vpc_account"], r["vpc_region"], r["status"]) for r in rows}
+    assert got[e["spoke"]] == ("123456789012", "us-east-1", "missing")
+    assert got[e["vpc_b"]] == (OTHER_ACCT, "us-east-1", "missing")
+    assert got[e["vpc_w"]] == (OTHER_ACCT, "us-west-2", "no-coverage")
+    text = plan.read_text()
+    assert f"create-vpc-association-authorization --hosted-zone-id {e['ssm']} --vpc VPCRegion=us-east-1,VPCId={e['vpc_b']}" in text
+    assert f"associate-vpc-with-hosted-zone --hosted-zone-id {e['ssm']} --vpc VPCRegion=us-east-1,VPCId={e['vpc_b']} --profile wl-b" in text
+    assert f"associate-vpc-with-hosted-zone --hosted-zone-id {e['ssm']} --vpc VPCRegion=us-east-1,VPCId={e['spoke']} --profile wl-a" in text
+
+    assert pm.main(["-q", "--phz-profile", "wl-a", "--vpc-profile", "wl-a,wl-b", "--region", "us-east-1,us-west-2"]) == 0
+    assert "VPC_ACCOUNT" in capsys.readouterr().out  # table shows the account with several
+
+
+def test_moto_several_vpc_profiles_html(two_accounts, capsys, tmp_path):
+    reports = tmp_path / "reports"
+    assert pm.main(["-q", "-o", "html", "--reports-dir", str(reports), "--phz-profile", "wl-a",
+                    "--vpc-profile", "wl-b", "--vpc-profile", "wl-a"]) == 0
+    path = capsys.readouterr().out.strip()
+    assert path == str(reports / f"{OTHER_ACCT}+123456789012" / "phz-match_123456789012.html")
+    page = open(path).read()
+    assert "<th>Account</th>" in page and two_accounts["vpc_b"] in page
+    assert f"phz-match_{OTHER_ACCT}+123456789012_123456789012.sh" in page
+
+
+def test_moto_duplicate_vpc_profile_account_skipped(two_accounts, capsys, caplog, tmp_path):
+    creds = tmp_path / "aws_credentials"
+    creds.write_text(creds.read_text() + "[wl-a2]\naws_access_key_id = testing\naws_secret_access_key = testing\n")
+    assert pm.main(["--json", "--phz-profile", "wl-a", "--vpc-profile", "wl-a,wl-b", "--vpc-profile", "wl-b,wl-a2"]) == 0
+    assert {r["vpc_account"] for r in json.loads(capsys.readouterr().out)} == {OTHER_ACCT, "123456789012"}
+    assert "--vpc-profile wl-a2 is account 123456789012, already read with --vpc-profile wl-a" in caplog.text
+
+
+def test_several_vpc_profiles_reject_single_account_flags(capsys):
+    assert pm.main(["-q", "--vpc-profile", "a,b", "--account", "123456789012"]) == 2
+    assert pm.main(["-q", "--vpc-profile", "a", "--vpc-profile", "b", "--cli-vpc-profile", "x"]) == 2
+    assert pm.main(["-q", "--region", "us-east-1", "--region", "nowhere"]) == 2
+
+
+def test_single_profile_paths_unchanged(env, capsys, tmp_path, monkeypatch):
+    (tmp_path / "aws_credentials").write_text("[wl-a]\naws_access_key_id = testing\naws_secret_access_key = testing\n")
+    monkeypatch.setenv("VPCE_VPC_PROFILE", "wl-a")
+    plan = tmp_path / "plan.sh"
+    assert pm.main(["--json", "-q", "--plan", str(plan), "--cli-vpc-profile", "runner"]) == 0
+    assert {r["vpc_account"] for r in json.loads(capsys.readouterr().out)} == {"123456789012"}
+    assert f"--vpc VPCRegion=us-east-1,VPCId={env['spoke']} --profile runner" in plan.read_text()
+    # --vpc-region wins over several --region values
+    ec2w = boto3.client("ec2", region_name="us-west-2")
+    west = ec2w.create_vpc(CidrBlock="10.7.0.0/16")["Vpc"]["VpcId"]
+    assert pm.main(["--json", "-q", "--region", "us-east-1,eu-west-1", "--vpc-region", "us-west-2"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert {r["vpc_region"] for r in rows} == {"us-west-2"} and west in {r["vpc_id"] for r in rows}
+    monkeypatch.setenv("AWS_REGION", "us-west-2")
+    assert pm.main(["--json", "-q"]) == 0
+    assert {r["vpc_region"] for r in json.loads(capsys.readouterr().out)} == {"us-west-2"}
+
+
+def test_accounts_label_and_multi_skip_text():
+    assert pm.accounts_label(["2" * 12, "1" * 12]) == "111111111111+222222222222"
+    long = pm.accounts_label([f"{i:012d}" for i in range(10)])
+    assert long.startswith("10-accounts-") and len(long) < 30
+    zones = [ez("ZK", KMS)]
+    own = [{"zone_id": "ZL", "zone_name": KMS, "zone_owner": "vpce.amazonaws.com"}]
+    steps = pm.build_plan(pm.match([wv("vpc-a", zones=own)], zones), zones, HUB_ACCT)
+    text = pm.plan_script(steps, HUB_ACCT, {WL_ACCT: "wl"}, "hub")
+    assert f"account {WL_ACCT}: conflict:" in text
+
+
+def test_vpc_profile_in_accounts_help(capsys):
+    with pytest.raises(SystemExit):
+        pm.main(["--help"])
+    out = capsys.readouterr().out
+    accounts = out[out.index("\naccounts:"):out.index("\nPHZ selection")]
+    assert "\n  --vpc-profile PROFILE" in accounts
+
+
+def test_moto_vpc_found_not_searched_again(two_accounts, capsys, caplog, monkeypatch):
+    """Once every --vpc is found, later Regions and accounts are not read."""
+    e = two_accounts
+    calls = []
+    real = pm.AccountSessions.client
+    monkeypatch.setattr(pm.AccountSessions, "client", lambda self, svc, account=None, region=None:
+                        (calls.append((self.profile, svc, region)), real(self, svc, account, region))[1])
+    caplog.set_level("DEBUG", logger="phz_match")
+    argv = ["--json", "--phz-profile", "wl-a", "--vpc-profile", "wl-b,wl-a", "--region", "us-east-1,us-west-2", "--vpc", e["vpc_b"]]
+    assert pm.main(argv) == 0
+    assert [r["vpc_id"] for r in json.loads(capsys.readouterr().out)] == [e["vpc_b"]]
+    ec2 = [c for c in calls if c[1] == "ec2" and c[0] in ("wl-a", "wl-b") and c[2] in ("us-east-1", "us-west-2")]
+    assert ("wl-b", "ec2", "us-west-2") not in ec2  # found in us-east-1
+    assert "account 123456789012 not searched" in caplog.text
+    assert "not found" not in caplog.text
