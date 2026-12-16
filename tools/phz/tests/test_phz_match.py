@@ -445,3 +445,61 @@ def test_moto_vpc_found_not_searched_again(two_accounts, capsys, caplog, monkeyp
     assert ("wl-b", "ec2", "us-west-2") not in ec2  # found in us-east-1
     assert "account 123456789012 not searched" in caplog.text
     assert "not found" not in caplog.text
+
+
+# --------------------------------------------------------------------------- coverage-only views
+
+
+def test_render_coverage_grid():
+    import io
+
+    zones = [ez("ZSSM", SSM, associated=[("us-east-1", "vpc-a")]), ez("ZKMS", KMS)]
+    rows = pm.match([wv("vpc-a"), wv("vpc-b"), wv("vpc-eu", "eu-west-1")], zones)
+    buf = io.StringIO()
+    pm.render_coverage(rows, stream=buf)
+    lines = buf.getvalue().splitlines()
+    assert lines[0] == "us-east-1"
+    assert lines[1].split() == ["VPC", "kms", "ssm"]
+    assert lines[3].split() == ["vpc-a", "vpc-a", "—", "✓"]  # name, id, kms missing, ssm associated
+    assert "No endpoint PHZ for eu-west-1: 1 VPC(s) without coverage." in buf.getvalue()
+    assert "\033[" not in buf.getvalue()  # not a terminal
+    multi = io.StringIO()
+    pm.render_coverage(rows, multi_account=True, stream=multi)
+    assert f"vpc-a vpc-a ({WL_ACCT})" in multi.getvalue()
+    empty = io.StringIO()
+    pm.render_coverage([], stream=empty)
+    assert empty.getvalue() == "No workload VPCs selected.\n"
+
+
+def test_moto_coverage_output(env, capsys):
+    assert pm.main(["-q", "-o", "coverage"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("us-east-1\n") and "ssm" in out and env["spoke"] in out and "VPC_ID" not in out
+
+
+def test_moto_html_coverage_only(env, capsys, tmp_path):
+    out = tmp_path / "c.html"
+    assert pm.main(["-q", "-o", "html", "--coverage-only", "--out", str(out)]) == 0
+    page = out.read_text()
+    assert 'class="matrix"' in page and env["spoke"] in page
+    assert 'id="pairs"' not in page and "Association script" not in page and "Endpoint PHZs" not in page
+    assert pm.main(["-q", "--coverage-only"]) == 2  # not with the table
+    assert pm.main(["-q", "-o", "coverage", "--coverage-only"]) == 0
+    reports = tmp_path / "reports"
+    assert pm.main(["-q", "-o", "html", "--coverage-only", "--reports-dir", str(reports)]) == 0
+    assert pm.main(["-q", "-o", "html", "--reports-dir", str(reports)]) == 0
+    capsys.readouterr()
+    acct = "123456789012"
+    assert sorted(p.name for p in (reports / acct).iterdir()) == [f"phz-match-coverage_{acct}.html", f"phz-match_{acct}.html"]
+
+
+def test_render_coverage_wide_names_align():
+    import io
+
+    zones = [ez("ZSSM", SSM)]
+    vpcs = [wv("vpc-a"), wv("vpc-b")]
+    vpcs[0].name = "生产"  # two wide characters = 4 columns
+    buf = io.StringIO()
+    pm.render_coverage(pm.match(vpcs, zones), stream=buf)
+    body = [l for l in buf.getvalue().splitlines() if "vpc-" in l]
+    assert {pm.display_width(l.split("—")[0]) for l in body} == {pm.display_width(body[0].split("—")[0])}
